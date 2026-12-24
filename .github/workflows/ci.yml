@@ -37,33 +37,64 @@ jobs:
         env:
           CGO_ENABLED: '0'
 
-      - name: Interactive end-to-end tests
-        run: |
-          set +e
-          python scripts/test_interactive.py 2>&1 | tee "$RUNNER_TEMP/interactive_test.log"
-          code=${PIPESTATUS[0]}
-          {
-            echo "## Interactive E2E Tests (exit=$code)"
-            echo '```text'
-            cat "$RUNNER_TEMP/interactive_test.log"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          exit $code
+      - name: E2E-01-cancel-n-preserves
+        if: always()
+        run: python scripts/test_interactive.py --only 1
+
+      - name: E2E-02-preview-file-count
+        if: always()
+        run: python scripts/test_interactive.py --only 2
+
+      - name: E2E-03-fullpath-before-scan
+        if: always()
+        run: python scripts/test_interactive.py --only 3
+
+      - name: E2E-04-menu-valid
+        if: always()
+        run: python scripts/test_interactive.py --only 4
+
+      - name: E2E-05-enter-cancels
+        if: always()
+        run: python scripts/test_interactive.py --only 5
+
+      - name: E2E-06-invalid-input-cancels
+        if: always()
+        run: python scripts/test_interactive.py --only 6
+
+      - name: E2E-07-confirm-y-deletes
+        if: always()
+        run: python scripts/test_interactive.py --only 7
+
+      - name: E2E-08-multi-targets
+        if: always()
+        run: python scripts/test_interactive.py --only 8
+
+      - name: E2E-09-dry-run-counts
+        if: always()
+        run: python scripts/test_interactive.py --only 9
+
+      - name: E2E-10-noninteractive-delete
+        if: always()
+        run: python scripts/test_interactive.py --only 10
+
+      - name: E2E-11-detach-releases-path
+        if: always()
+        run: python scripts/test_interactive.py --only 11
+
+      - name: E2E-12-detach-cleanup-done
+        if: always()
+        run: python scripts/test_interactive.py --only 12
+
+      - name: E2E-13-detach-log-result
+        if: always()
+        run: python scripts/test_interactive.py --only 13
 
       - name: Audit logging end-to-end tests
-        run: |
-          set +e
-          python scripts/test_logging.py 2>&1 | tee "$RUNNER_TEMP/logging_test.log"
-          code=${PIPESTATUS[0]}
-          {
-            echo "## Audit Logging E2E Tests (exit=$code)"
-            echo '```text'
-            cat "$RUNNER_TEMP/logging_test.log"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          exit $code
+        if: always()
+        run: python scripts/test_logging.py
 
       - name: Upload fdel.exe artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: fdel-windows-amd64
