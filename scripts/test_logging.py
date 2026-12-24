@@ -3,7 +3,14 @@ import ctypes
 import os
 import shutil
 import subprocess
+import sys
 import time
+
+# 兼容英文等非中文 Windows 环境（默认 stdout 可能为 cp1252）：强制 UTF-8 输出
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FDEL = os.environ.get("FDEL_EXE", os.path.join(ROOT, "fdel.exe"))
