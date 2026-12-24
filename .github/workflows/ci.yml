@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-and-test:
+    name: Windows Vet, Test & Build
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.21.x'
+          cache: true
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Unit tests
+        run: go test -v -timeout 180s ./...
+
+      - name: Build fdel.exe
+        run: go build -trimpath -ldflags="-s -w" -o fdel.exe ./cmd/fdel
+        env:
+          CGO_ENABLED: '0'
+
+      - name: Interactive end-to-end tests
+        run: python scripts/test_interactive.py
+
+      - name: Audit logging end-to-end tests
+        run: python scripts/test_logging.py
+
+      - name: Upload fdel.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fdel-windows-amd64
+          path: fdel.exe
+          if-no-files-found: error
+          retention-days: 14
