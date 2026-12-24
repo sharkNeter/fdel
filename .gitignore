@@ -1,0 +1,19 @@
+# 编译产物（本地保留 fdel.exe 方便拖拽使用，不提交二进制）
+/fdel.exe
+*.exe
+*.test
+*.out
+
+# 运行期日志与自动轮转备份
+/logs/
+*.log
+*.log.old
+
+# 本地工作记忆目录（保留在磁盘，不纳入版本控制）
+.workbuddy/
+
+# Python 缓存与测试临时沙盒
+__pycache__/
+*.pyc
+/.test_sandbox/
+/.tmp*/
