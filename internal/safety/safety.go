@@ -4,6 +4,8 @@
 package safety
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,18 +14,24 @@ import (
 	"unsafe"
 )
 
-// CheckTargetSafety 精确拦截磁盘根目录、Windows 目录、用户主目录根与当前工作目录，防止误删。
-// 只拦截精确根路径，不会拦截里面的正常子目录（例如允许 C:\Users\me\proj\node_modules）。
-func CheckTargetSafety(input string, allowDot bool) (string, error) {
+// SensitiveRetryAdvice 是各界面统一使用的敏感目录拦截说明与手动改名重试指引。
+const SensitiveRetryAdvice = `安全保护说明与重试建议：
+  1) 上述敏感目录已被硬性保护，本工具不会删除它们本身（无任何参数可绕过此保护）。
+  2) 若确需删除普通目录：请先退出占用它的程序，在资源管理器中手动【修改目录名】为普通名称后，
+     再对新目录名重试（交互界面中可直接输入改名后的新路径重试）。
+  3) 系统目录或磁盘根目录请勿改名，请只传入其中需要清理的普通子目录。`
+
+// CheckTargetSafety 精确拦截敏感目录，防止手滑破坏系统或清空个人配置。
+// 重要：本函数不接受任何绕过开关（没有 allow-dot 参数），敏感目录保护对 CLI 参数注入不可绕过。
+// 只拦截精确根路径，不会拦截里面的普通子目录（例如允许 C:\Users\me\proj\node_modules）。
+func CheckTargetSafety(input string) (string, error) {
 	trimmed := strings.TrimSpace(input)
 	if trimmed == "" {
 		return "", fmt.Errorf("空路径")
 	}
-	if !allowDot {
-		cleanIn := filepath.Clean(trimmed)
-		if cleanIn == "." {
-			return "", fmt.Errorf("拒绝删除当前目录 \".\"（如确需删除当前目录请加 --allow-dot 并退出该目录后再运行）")
-		}
+	cleanIn := filepath.Clean(trimmed)
+	if cleanIn == "." {
+		return "", fmt.Errorf("敏感目录保护：目标是当前目录 \".\"（当前工作目录不可直接删除）")
 	}
 
 	abs, err := filepath.Abs(trimmed)
@@ -32,39 +40,42 @@ func CheckTargetSafety(input string, allowDot bool) (string, error) {
 	}
 	cleanAbs := filepath.Clean(abs)
 
-	if !allowDot {
-		if wd, err := os.Getwd(); err == nil {
-			if strings.EqualFold(cleanAbs, filepath.Clean(wd)) {
-				return "", fmt.Errorf("拒绝删除当前工作目录本身（请退出到上级目录后指定目录名删除）")
-			}
+	if wd, err := os.Getwd(); err == nil {
+		if strings.EqualFold(cleanAbs, filepath.Clean(wd)) {
+			return "", fmt.Errorf("敏感目录保护：目标是当前工作目录本身（终端或程序正在该目录下运行）")
 		}
 	}
 
 	// 1) 盘符根目录（C:\）或 UNC 共享根（\\server\share）
 	vol := filepath.VolumeName(cleanAbs)
 	if strings.TrimRight(cleanAbs, `\`) == strings.TrimRight(vol, `\`) {
-		return "", fmt.Errorf("拒绝删除磁盘根目录 %s", cleanAbs)
+		return "", fmt.Errorf("敏感目录保护：目标是磁盘根目录 %s（删除根目录会破坏整个分区）", cleanAbs)
 	}
 
-	// 2) 系统与用户根目录精确保护
-	protected := []string{}
-	if v := os.Getenv("SystemRoot"); v != "" {
-		protected = append(protected, v)
-	} else {
-		protected = append(protected, `C:\Windows`)
+	// 2) 系统核心目录精确保护（含 System32，但允许其内部的普通临时子目录）
+	sysRoot := os.Getenv("SystemRoot")
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
 	}
+	systemDirs := []string{sysRoot, filepath.Join(sysRoot, "System32")}
 	for _, env := range []string{"ProgramFiles", "ProgramFiles(x86)", "ProgramData"} {
 		if v := os.Getenv(env); v != "" {
-			protected = append(protected, v)
+			systemDirs = append(systemDirs, v)
 		}
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		protected = append(protected, home)
-		protected = append(protected, filepath.Dir(home))
-	}
-	for _, p := range protected {
+	for _, p := range systemDirs {
 		if p != "" && strings.EqualFold(cleanAbs, filepath.Clean(p)) {
-			return "", fmt.Errorf("出于安全保护，拒绝删除系统/用户核心目录：%s", cleanAbs)
+			return "", fmt.Errorf("敏感目录保护：目标是系统核心目录 %s（直接删除会导致系统故障）", cleanAbs)
+		}
+	}
+
+	// 3) 用户个人配置根目录保护
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		protectedUser := []string{home, filepath.Dir(home)}
+		for _, p := range protectedUser {
+			if p != "" && strings.EqualFold(cleanAbs, filepath.Clean(p)) {
+				return "", fmt.Errorf("敏感目录保护：目标是用户主目录根 %s（直接删除会清空个人配置与数据）", cleanAbs)
+			}
 		}
 	}
 
@@ -72,7 +83,6 @@ func CheckTargetSafety(input string, allowDot bool) (string, error) {
 }
 
 // IsExplorerParent 判断父进程是否是 explorer.exe（拖拽/双击启动）。
-// 用于自动开启交互确认与完成后暂停窗口；在 cmd/脚本/终端里运行返回 false 不阻塞。
 func IsExplorerParent() bool {
 	snapshot, err := syscall.CreateToolhelp32Snapshot(syscall.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
@@ -116,4 +126,39 @@ func IsOurTrashName(name string) bool {
 		}
 	}
 	return true
+}
+
+// GenerateInternalToken 生成加密安全的随机令牌（64 位小写 hex 字符串），仅经环境变量传递。
+func GenerateInternalToken() string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%064x", uint64(os.Getpid())*1000003+uint64(len(b)))
+	}
+	return hex.EncodeToString(b)
+}
+
+// IsInternalTokenEnvValid 校验后台子进程环境变量令牌格式是否有效（64 位小写 hex）。
+func IsInternalTokenEnvValid(val string) bool {
+	if len(val) != 64 {
+		return false
+	}
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// CheckTrashTarget 校验后台清理目标必须通过安全黑名单且目录名严格为 .fdel-trash-<pid>-<seq>。
+func CheckTrashTarget(raw string) (string, error) {
+	abs, err := CheckTargetSafety(raw)
+	if err != nil {
+		return "", err
+	}
+	if !IsOurTrashName(filepath.Base(abs)) {
+		return "", fmt.Errorf("拒绝非本工具临时垃圾目录命名的目标: %s", filepath.Base(abs))
+	}
+	return abs, nil
 }

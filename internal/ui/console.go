@@ -12,11 +12,11 @@ import (
 )
 
 var (
-	kernel32DLL                     = syscall.NewLazyDLL("kernel32.dll")
-	procSetConsoleTitleW            = kernel32DLL.NewProc("SetConsoleTitleW")
-	procGetConsoleScreenBufferInfo  = kernel32DLL.NewProc("GetConsoleScreenBufferInfo")
-	procSetConsoleOutputCP          = kernel32DLL.NewProc("SetConsoleOutputCP")
-	procGetConsoleOutputCP          = kernel32DLL.NewProc("GetConsoleOutputCP")
+	kernel32DLL                    = syscall.NewLazyDLL("kernel32.dll")
+	procSetConsoleTitleW           = kernel32DLL.NewProc("SetConsoleTitleW")
+	procGetConsoleScreenBufferInfo = kernel32DLL.NewProc("GetConsoleScreenBufferInfo")
+	procSetConsoleOutputCP         = kernel32DLL.NewProc("SetConsoleOutputCP")
+	procGetConsoleOutputCP         = kernel32DLL.NewProc("GetConsoleOutputCP")
 )
 
 // EnableUTF8Console 临时把控制台输出编码切为 UTF-8(65001)，返回恢复函数（非控制台或已是 UTF-8 时返回空函数）。

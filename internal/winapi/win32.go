@@ -23,7 +23,7 @@ const (
 // 包内常量
 const (
 	// FindExInfoBasic = 1：枚举目录时不查询 8.3 短文件名，减少额外的 NTFS 信息类查询。
-	findExInfoBasic      = 1
+	findExInfoBasic = 1
 	// FIND_FIRST_EX_LARGE_FETCH：让内核一次返回更大的目录项批次，减少系统调用次数。
 	findFirstExLargeFetch = 0x00000002
 
@@ -45,9 +45,9 @@ const (
 
 	getFileExInfoStandard = 0
 
-	errNotFound1     syscall.Errno = 2 // ERROR_FILE_NOT_FOUND
-	errNotFound3     syscall.Errno = 3 // ERROR_PATH_NOT_FOUND
-	ErrAccessDenied  syscall.Errno = 5 // ERROR_ACCESS_DENIED
+	errNotFound1    syscall.Errno = 2 // ERROR_FILE_NOT_FOUND
+	errNotFound3    syscall.Errno = 3 // ERROR_PATH_NOT_FOUND
+	ErrAccessDenied syscall.Errno = 5 // ERROR_ACCESS_DENIED
 )
 
 var (

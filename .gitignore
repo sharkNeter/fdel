@@ -1,6 +1,8 @@
 # 编译产物（本地保留 fdel.exe 方便拖拽使用，不提交二进制）
 /fdel.exe
 *.exe
+*.exe.old
+*.exe.icon_tmp
 *.test
 *.out
 

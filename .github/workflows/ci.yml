@@ -15,8 +15,6 @@ jobs:
   build-and-test:
     name: Windows Vet, Test & Build
     runs-on: windows-latest
-    env:
-      PYTHONUTF8: '1'
 
     steps:
       - name: Checkout
@@ -31,19 +29,16 @@ jobs:
       - name: Go vet
         run: go vet ./...
 
-      - name: Unit tests
-        run: go test -v -timeout 180s ./...
+      - name: Unit and end-to-end tests
+        run: go test -v -timeout 300s ./...
 
       - name: Build fdel.exe
-        run: go build -trimpath -ldflags="-s -w" -o fdel.exe ./cmd/fdel
+        run: go build -trimpath -ldflags="-s -w" -o fdel.exe ./cli
         env:
           CGO_ENABLED: '0'
 
-      - name: Interactive end-to-end tests
-        run: python scripts/test_interactive.py
-
-      - name: Audit logging end-to-end tests
-        run: python scripts/test_logging.py
+      - name: Embed application icon
+        run: go run ./tools/genicon -ico assets/fdel.ico -exe fdel.exe
 
       - name: Upload fdel.exe artifact
         uses: actions/upload-artifact@v4

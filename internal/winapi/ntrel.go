@@ -16,7 +16,7 @@ import (
 // 3) 始终带 OPEN_REPARSE_POINT，对符号链接 / Junction 只操作链接本身，绝不触碰目标目录。
 
 const (
-	synchronizeAccess = 0x00100000 // SYNCHRONIZE（用 FILE_SYNCHRONOUS_IO_NONALERT 时必须一起申请）
+	synchronizeAccess  = 0x00100000 // SYNCHRONIZE（用 FILE_SYNCHRONOUS_IO_NONALERT 时必须一起申请）
 	objCaseInsensitive = 0x00000040
 
 	// NtOpenFile 的 OpenOptions（注意与 Win32 CreateFile 常量数值不同）
@@ -255,4 +255,47 @@ func RemoveLeafRelative(hDir syscall.Handle, name string, attr uint32, sb *Scrat
 		return nil
 	}
 	return CallErr(e3)
+}
+
+// OpenRootHandleNoFollow 以【仅列目录权限 FILE_LIST_DIRECTORY】打开根目录句柄（带 OPEN_REPARSE_POINT 绝不跟随链接）。
+// 安全与并发关键：保持打开的目录句柄【绝不能申请 DELETE 权限】！NTFS 规定目录被 DELETE 句柄打开期间，
+// 会锁定其目录索引导致内部子项无法删除或改名；这里只申请列表权限，所有子项删除各自通过短句柄完成。
+func OpenRootHandleNoFollow(pExt string, sb *ScratchBuf) (syscall.Handle, error) {
+	pp := sb.ptr(pExt)
+	rh, _, e1 := procCreateFileW.Call(
+		pp,
+		0x0001|0x0080, // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES（无 DELETE）
+		uintptr(fileShareRead|fileShareWrite|fileShareDelete),
+		0,
+		uintptr(openExisting),
+		uintptr(fileFlagBackupSemantics|fileFlagOpenReparsePoint),
+		0,
+	)
+	h := syscall.Handle(rh)
+	if h == syscall.InvalidHandle {
+		return syscall.InvalidHandle, CallErr(e1)
+	}
+	return h, nil
+}
+
+// OpenRelativeAnyType 相对已打开的父目录句柄以【仅列表权限】打开对象（供后续枚举及作为子项打开的锚点）。
+// 带 FILE_OPEN_REPARSE_POINT 且不强加目录类型标志：即使外部在排队窗口内把它换成链接或普通文件，
+// 打开的也是该对象本身而非外部目标；调用方用 GetHandleAttributes 检查句柄真实属性决定后续动作。
+func OpenRelativeAnyType(parentH syscall.Handle, name string, sb *ScratchBuf) (syscall.Handle, error) {
+	p16, byteLen := sb.u16Of(name)
+	us := ntUnicodeString{Length: byteLen, MaximumLength: byteLen, Buffer: p16}
+	// 必须包含 FILE_READ_ATTRIBUTES(0x80)，否则 NtOpenFile 直开句柄查 GetFileInformationByHandle 会报 Access denied；
+	// 不带 DELETE，因此保持父句柄打开不会锁定子目录的删除/改名。
+	desired := uint32(synchronizeAccess | 0x0001 | 0x0080)
+	opts := uint32(ntOptSynchronousIoNonalert | ntOptOpenReparsePoint)
+	return ntOpenRelative(parentH, &us, desired, opts)
+}
+
+// GetHandleAttributes 从已打开句柄读取其指向对象的真实属性（不通过路径二次解析）。
+func GetHandleAttributes(h syscall.Handle) (uint32, error) {
+	var info syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(h, &info); err != nil {
+		return 0, err
+	}
+	return info.FileAttributes, nil
 }

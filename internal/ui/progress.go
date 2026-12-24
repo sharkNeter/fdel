@@ -20,7 +20,7 @@ func NewProgressDisplay(label string, enabled bool) (func(walker.ProgressSnapsho
 	}
 
 	p := &progressDisplay{
-		label:  label,
+		label:   label,
 		startAt: time.Now(),
 	}
 
@@ -43,12 +43,12 @@ func NewProgressDisplay(label string, enabled bool) (func(walker.ProgressSnapsho
 }
 
 type progressDisplay struct {
-	label    string
-	startAt  time.Time
-	lastDraw time.Time
+	label     string
+	startAt   time.Time
+	lastDraw  time.Time
 	lastItems int64
-	lastCols int
-	mu       sync.Mutex
+	lastCols  int
+	mu        sync.Mutex
 }
 
 func (p *progressDisplay) draw(snap walker.ProgressSnapshot, force bool) {

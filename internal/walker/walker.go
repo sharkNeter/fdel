@@ -21,9 +21,9 @@ import (
 // Options 配置一次删除/统计任务的并发与行为参数。
 type Options struct {
 	Workers    int
-	Engine     string // "ntrel"（默认，相对句柄删除）、"win32"、"posix"
-	Retries    int    // 遇到外部占用/瞬时冲突时的前台重试次数
-	DryRun     bool   // 只统计不删除
+	Engine     string                 // "ntrel"（默认，相对句柄删除）、"win32"、"posix"
+	Retries    int                    // 遇到外部占用/瞬时冲突时的前台重试次数
+	DryRun     bool                   // 只统计不删除
 	OnProgress func(ProgressSnapshot) // 非 nil 时内部定时推送进度快照（约每 200ms 一次）
 }
 
@@ -45,17 +45,17 @@ type ProgressSnapshot struct {
 	Dirs       int64
 	Links      int64
 	Bytes      int64
-	CurrentDir string // 去掉 \\?\ 前缀的当前处理目录路径
+	CurrentDir string
 }
 
 // Stats 记录单棵目录树的统计结果（内部计数使用原子操作，跨 goroutine 汇总安全）。
 type Stats struct {
-	Files      int64 // 删除（或 dry-run 统计）的普通文件数
-	Dirs       int64 // 删除的目录数（dry-run 模式下为发现的子目录数）
-	Links      int64 // 删除的符号链接 / Junction 数
-	Bytes      int64 // 文件总逻辑大小（字节）
-	ErrCount   int64 // 真正未能删除的“文件/链接”数量
-	DirNotEmpty int64 // 因内部仍有未删文件而留下的目录数（不重复计为文件失败）
+	Files       int64
+	Dirs        int64
+	Links       int64
+	Bytes       int64
+	ErrCount    int64
+	DirNotEmpty int64
 
 	mu         sync.Mutex
 	errSamples []string
@@ -150,11 +150,18 @@ func (q *taskQueue) close() {
 	q.cond.Broadcast()
 }
 
-// dirTask 代表删除一个目录内容的任务；pending 引用计数保证只有所有文件和子目录都移除后才删自己。
+// dirTask 代表删除一个目录内容的任务。
+// hDir 所有权规则：
+//   - 根任务在进入 worker 前已打开 hDir；子任务初始 hDir 为 0，由自己的 processDir 相对父句柄打开。
+//   - 父目录的 pending 在任何一个子任务完成 finishDir 之前始终 >= 1，因此子任务使用 t.parent.hDir 时父句柄必定未关闭。
+//   - hDir 只在 finishDir 中当 d.pending 递减到 0（所有子任务均已完成、不再访问 d.hDir）时关闭。
 type dirTask struct {
-	path    string
-	parent  *dirTask
-	pending int32
+	path       string
+	name       string // 子目录在父目录中的名称（仅用于相对父句柄打开）
+	parent     *dirTask
+	pending    int32
+	hDir       syscall.Handle
+	skipRemove bool // 发生链接替换/类型变化等特殊情况时，收尾阶段不再按路径删目录
 }
 
 type runState struct {
@@ -164,10 +171,10 @@ type runState struct {
 }
 
 func isTransient(err error) bool {
-	return err == syscall.Errno(32) || // ERROR_SHARING_VIOLATION
+	return err == syscall.Errno(32) ||
 		err == winapi.ErrAccessDenied ||
 		err == syscall.ERROR_DIR_NOT_EMPTY ||
-		err == syscall.Errno(995) // ERROR_OPERATION_ABORTED
+		err == syscall.Errno(995)
 }
 
 func minInt(a, b int) int {
@@ -179,11 +186,9 @@ func minInt(a, b int) int {
 
 func (o *Options) retryDelay(attempt int) {
 	if o.Retries < 10 {
-		d := time.Duration(3<<uint(minInt(attempt, 3))) * time.Millisecond // 3, 6, 12, 24ms
-		time.Sleep(d)
+		time.Sleep(time.Duration(3<<uint(minInt(attempt, 3))) * time.Millisecond)
 		return
 	}
-	// 后台清理模式（Retries >= 10）更耐心：10~150ms 退避
 	d := time.Duration(10<<uint(minInt(attempt, 4))) * time.Millisecond
 	if d > 150*time.Millisecond {
 		d = 150 * time.Millisecond
@@ -229,13 +234,49 @@ func (o *Options) removeDirRetry(t *dirTask, s *Stats, sb *winapi.ScratchBuf) {
 	}
 }
 
+func (o *Options) removeRelDirRetry(parentH syscall.Handle, name, path string, s *Stats, sb *winapi.ScratchBuf) {
+	for i := 0; ; i++ {
+		// 相对仍打开的祖父【列表权限】句柄删除空目录自身：不受祖先路径改名/链接替换影响，且句柄内检查不跟随链接
+		err := winapi.RemoveLeafRelative(parentH, name, winapi.FileAttributeDirectory, sb)
+		if err == nil || winapi.IsNotFoundErr(err) {
+			atomic.AddInt64(&s.Dirs, 1)
+			return
+		}
+		if i >= o.Retries || !isTransient(err) {
+			// 最后回退一次传统按路径 RemoveDirectory（对链接也只删链接本身），仍失败才如实记录
+			if ferr := winapi.RemoveDir(path, "win32", sb); ferr == nil || winapi.IsNotFoundErr(ferr) {
+				atomic.AddInt64(&s.Dirs, 1)
+				return
+			}
+			if err == syscall.ERROR_DIR_NOT_EMPTY {
+				atomic.AddInt64(&s.DirNotEmpty, 1)
+			} else {
+				s.recordErr(path, err)
+			}
+			return
+		}
+		o.retryDelay(i)
+	}
+}
+
 func (o *Options) finishDir(t *dirTask, s *Stats, sb *winapi.ScratchBuf) {
 	for d := t; d != nil; d = d.parent {
 		if atomic.AddInt32(&d.pending, -1) != 0 {
 			break
 		}
-		if !o.DryRun {
-			o.removeDirRetry(d, s, sb)
+		// d.pending == 0：所有子任务已完成且不再访问 d.hDir。先关闭 d 自己的列表句柄，再删除 d 空目录。
+		if d.hDir != 0 {
+			syscall.CloseHandle(d.hDir)
+			d.hDir = 0
+		}
+		if !d.skipRemove && !o.DryRun {
+			if o.Engine == "ntrel" && d.parent != nil && d.parent.hDir != 0 {
+				// 相对仍打开的父列表句柄删除 d（父句柄无 DELETE 权限，不会阻塞子目录删除）
+				o.removeRelDirRetry(d.parent.hDir, d.name, d.path, s, sb)
+			} else {
+				// 根目录或回退分支：此时目录内容已全部清空，按路径删除空目录（遇链接也只删链接不跟随）
+				o.removeDirRetry(d, s, sb)
+			}
 		}
 	}
 }
@@ -252,8 +293,9 @@ func (o *Options) removeLeafRelRetry(hDir syscall.Handle, parentPath, name strin
 			return
 		}
 		if i >= o.Retries || !isTransient(err) {
-			// 懒拼接全路径：只在失败兜底/记日志分支拼接
 			childPath := parentPath + `\` + name
+			// 兜底删除链接时安全（不跟随链接）；普通文件若已变成链接，RemoveLeaf win32 路径对非重解析属性的目标调用需小心：
+			// 这里直接走 winapi 的句柄兜底前已保证普通文件走 SetFileAttributes，若外部换成链接会失败进入 removeByHandleDisposition（带 OPEN_REPARSE_POINT 只删链接）
 			if ferr := winapi.RemoveLeaf(childPath, attr, "win32", sb); ferr == nil || winapi.IsNotFoundErr(ferr) {
 				if attr&winapi.FileAttributeReparsePoint != 0 {
 					atomic.AddInt64(&s.Links, 1)
@@ -269,42 +311,84 @@ func (o *Options) removeLeafRelRetry(hDir syscall.Handle, parentPath, name strin
 	}
 }
 
+// openDirTaskHandle 为子任务打开并校验目录句柄。返回 true 表示确认为普通目录可正常遍历删除。
+// 若句柄打开失败、或排队期间被替换成了链接/普通文件，均安全处理并返回 false（同时设置 skipRemove 防止二次按路径删）。
+func (o *Options) openDirTaskHandle(t *dirTask, s *Stats, sb *winapi.ScratchBuf) bool {
+	if t.hDir == 0 {
+		h, err := winapi.OpenRelativeAnyType(t.parent.hDir, t.name, sb)
+		if err != nil {
+			s.recordErr(t.path, fmt.Errorf("相对父句柄打开子目录失败: %w", err))
+			t.skipRemove = true
+			return false
+		}
+		t.hDir = h
+	}
+
+	attr, err := winapi.GetHandleAttributes(t.hDir)
+	if err != nil {
+		s.recordErr(t.path, fmt.Errorf("读取句柄属性失败: %w", err))
+		syscall.CloseHandle(t.hDir)
+		t.hDir = 0
+		t.skipRemove = true
+		return false
+	}
+
+	// 排队窗口内被替换成了链接/Junction：绝不跟随进入目标目录，安全跳过并告警
+	if attr&winapi.FileAttributeReparsePoint != 0 {
+		s.recordErr(t.path, fmt.Errorf("安全拦截：子目录在遍历期间被替换为链接/Junction，已拒绝跟随并保留该链接"))
+		syscall.CloseHandle(t.hDir)
+		t.hDir = 0
+		t.skipRemove = true
+		return false
+	}
+
+	// 排队窗口内被替换成了普通文件：相对父列表句柄直接删除该文件本身
+	if attr&winapi.FileAttributeDirectory == 0 {
+		syscall.CloseHandle(t.hDir)
+		t.hDir = 0
+		t.skipRemove = true
+		err := winapi.RemoveLeafRelative(t.parent.hDir, t.name, attr, sb)
+		if err == nil || winapi.IsNotFoundErr(err) {
+			atomic.AddInt64(&s.Files, 1)
+		} else {
+			s.recordErr(t.path, err)
+		}
+		return false
+	}
+
+	return true
+}
+
 func (o *Options) processDir(t *dirTask, st *runState, s *Stats, sb *winapi.ScratchBuf) {
 	if o.OnProgress != nil {
 		s.curDir.Store(strings.TrimPrefix(t.path, `\\?\`))
 	}
 
-	enqueueSubdir := func(childPath string) {
+	enqueueSubdir := func(childPath, name string) {
 		if o.DryRun {
 			atomic.AddInt64(&s.Dirs, 1)
 		}
-		// 顺序铁律：先加父 pending 与全局 active 再 push
 		atomic.AddInt32(&t.pending, 1)
 		atomic.AddInt32(&st.active, 1)
-		st.q.push(&dirTask{path: childPath, parent: t, pending: 1})
+		st.q.push(&dirTask{path: childPath, name: name, parent: t, pending: 1})
 	}
 
 	var enErr error
 	if o.Engine == "ntrel" && !o.DryRun {
-		if hd, err := winapi.OpenDirForRelative(t.path, sb); err == nil {
-			defer syscall.CloseHandle(hd)
-			// 枚举和删除在同一个 hDir 句柄上完成，全程不拼接全路径
-			enErr = winapi.ForEachEntryRel(hd, sb, func(name string, attr uint32, size uint64) bool {
+		if o.openDirTaskHandle(t, s, sb) {
+			// 句柄级遍历：全程只使用已打开的 t.hDir，绝不按路径字符串重解析祖先目录
+			enErr = winapi.ForEachEntryRel(t.hDir, sb, func(name string, attr uint32, size uint64) bool {
 				isLink := attr&winapi.FileAttributeReparsePoint != 0
 				isDir := attr&winapi.FileAttributeDirectory != 0
 				if isDir && !isLink {
-					enqueueSubdir(t.path + `\` + name)
+					enqueueSubdir(t.path+`\`+name, name)
 					return true
 				}
 				if !isLink {
 					atomic.AddInt64(&s.Bytes, int64(size))
 				}
-				o.removeLeafRelRetry(hd, t.path, name, attr, s, sb)
+				o.removeLeafRelRetry(t.hDir, t.path, name, attr, s, sb)
 				return true
-			})
-		} else {
-			enErr = winapi.ForEachEntry(t.path, func(name string, attr uint32, size uint64) bool {
-				return o.processLeafFullPath(t, enqueueSubdir, name, attr, size, s, sb)
 			})
 		}
 	} else {
@@ -324,12 +408,12 @@ func (o *Options) processDir(t *dirTask, st *runState, s *Stats, sb *winapi.Scra
 	}
 }
 
-func (o *Options) processLeafFullPath(t *dirTask, enqueueSubdir func(string), name string, attr uint32, size uint64, s *Stats, sb *winapi.ScratchBuf) bool {
+func (o *Options) processLeafFullPath(t *dirTask, enqueueSubdir func(string, string), name string, attr uint32, size uint64, s *Stats, sb *winapi.ScratchBuf) bool {
 	isLink := attr&winapi.FileAttributeReparsePoint != 0
 	isDir := attr&winapi.FileAttributeDirectory != 0
 	childPath := t.path + `\` + name
 	if isDir && !isLink {
-		enqueueSubdir(childPath)
+		enqueueSubdir(childPath, name)
 		return true
 	}
 	if !isLink {
@@ -346,20 +430,62 @@ func (o *Options) processLeafFullPath(t *dirTask, enqueueSubdir func(string), na
 }
 
 // DeleteSingleRoot 处理单个目标（目录、普通文件、符号链接/Junction）。
-// targetExt 应为带 \\?\ 前缀的扩展路径（通过 winapi.ToExtendedPath 转换）。
-// 返回 (是否完全删除成功, 统计结果)。如果 opt.OnProgress 非 nil，内部定时调用它推送进度，返回前停止并回收推送 goroutine。
 func DeleteSingleRoot(targetExt string, opt Options) (bool, *Stats) {
 	s := newStats()
+
+	// 默认 ntrel 引擎：根目录以【仅列表权限 + OPEN_REPARSE_POINT】打开一次句柄，读句柄真实属性后直接用该句柄遍历（父目录链接替换不影响根句柄）。
+	if opt.Engine == "ntrel" && !opt.DryRun {
+		sb := winapi.NewScratch()
+		hRoot, err := winapi.OpenRootHandleNoFollow(targetExt, sb)
+		if err != nil {
+			if winapi.IsNotFoundErr(err) {
+				return true, s
+			}
+			// 若是普通文件（非目录打开失败），直接按普通文件删除（不跟随链接）
+			if ferr := winapi.RemoveLeaf(targetExt, 0, "win32", sb); ferr == nil || winapi.IsNotFoundErr(ferr) {
+				atomic.AddInt64(&s.Files, 1)
+				return true, s
+			}
+			s.recordErr(targetExt, err)
+			return false, s
+		}
+		attr, err := winapi.GetHandleAttributes(hRoot)
+		if err != nil {
+			syscall.CloseHandle(hRoot)
+			s.recordErr(targetExt, err)
+			return false, s
+		}
+
+		// 根目标是链接或普通文件（非普通目录）：关闭列表句柄后走叶子删除（链接只删链接本身，普通文件含只读处理）
+		if attr&winapi.FileAttributeReparsePoint != 0 || attr&winapi.FileAttributeDirectory == 0 {
+			syscall.CloseHandle(hRoot)
+			derr := winapi.RemoveLeaf(targetExt, attr, "win32", sb)
+			if derr != nil {
+				s.recordErr(targetExt, derr)
+				return false, s
+			}
+			if attr&winapi.FileAttributeReparsePoint != 0 {
+				atomic.AddInt64(&s.Links, 1)
+			} else {
+				atomic.AddInt64(&s.Files, 1)
+			}
+			return true, s
+		}
+
+		// 真实目录：使用已打开的列表权限句柄 hRoot 启动并行遍历（根 hRoot 在所有子任务收尾完成前不关闭，防止外部改名根路径影响遍历）
+		return runParallelTree(&dirTask{path: targetExt, hDir: hRoot, pending: 1}, opt, s)
+	}
+
+	// win32 / posix / dryRun：按属性判断后走对应路径
 	attr, err := winapi.GetFileAttributes(targetExt)
 	if err != nil {
 		if winapi.IsNotFoundErr(err) {
-			return true, s // 本来就不存在视为成功
+			return true, s
 		}
 		s.recordErr(targetExt, err)
 		return false, s
 	}
 
-	// 根目标本身是链接：只删链接本身，绝不进入遍历！
 	if attr&winapi.FileAttributeReparsePoint != 0 {
 		before := atomic.LoadInt64(&s.ErrCount)
 		if opt.DryRun {
@@ -369,7 +495,6 @@ func DeleteSingleRoot(targetExt string, opt Options) (bool, *Stats) {
 		}
 		return atomic.LoadInt64(&s.ErrCount) == before, s
 	}
-
 	if attr&winapi.FileAttributeDirectory == 0 {
 		before := atomic.LoadInt64(&s.ErrCount)
 		if opt.DryRun {
@@ -380,7 +505,10 @@ func DeleteSingleRoot(targetExt string, opt Options) (bool, *Stats) {
 		return atomic.LoadInt64(&s.ErrCount) == before, s
 	}
 
-	// 真实目录：可选启动进度快照推送 goroutine
+	return runParallelTree(&dirTask{path: targetExt, pending: 1}, opt, s)
+}
+
+func runParallelTree(rootTask *dirTask, opt Options, s *Stats) (bool, *Stats) {
 	var stopProg func()
 	if opt.OnProgress != nil {
 		stopCh := make(chan struct{})
@@ -432,7 +560,7 @@ func DeleteSingleRoot(targetExt string, opt Options) (bool, *Stats) {
 			}
 		}()
 	}
-	st.q.push(&dirTask{path: targetExt, pending: 1})
+	st.q.push(rootTask)
 
 	<-st.done
 	wg.Wait()
@@ -443,11 +571,11 @@ func DeleteSingleRoot(targetExt string, opt Options) (bool, *Stats) {
 	return atomic.LoadInt64(&s.ErrCount) == 0 && atomic.LoadInt64(&s.DirNotEmpty) == 0, s
 }
 
-// NextTrashPath 生成同级目录下的临时垃圾目录名（同卷，保证 rename 是原子 MFT 操作）。
+// NextTrashPath 生成同级目录下的临时垃圾目录名（严格 .fdel-trash-<纯数字>-<纯数字> 两段格式，同卷保证原子改名）。
 func NextTrashPath(targetAbs string, pid, seq int) string {
 	parent := filepath.Dir(targetAbs)
-	for k := 0; k < 1000; k++ {
-		name := fmt.Sprintf(".fdel-trash-%d-%d", pid, seq*1000+k)
+	for k := 0; k < 10000; k++ {
+		name := fmt.Sprintf(".fdel-trash-%d-%d", pid, seq*10000+k)
 		p := filepath.Join(parent, name)
 		ext, err := winapi.ToExtendedPath(p)
 		if err != nil {
@@ -457,11 +585,21 @@ func NextTrashPath(targetAbs string, pid, seq int) string {
 			return p
 		}
 	}
-	return filepath.Join(parent, fmt.Sprintf(".fdel-trash-%d-%d-%d", pid, seq, time.Now().UnixNano()))
+	// 兜底同样保持两段纯数字格式，兼容 IsOurTrashName 与后台清理校验
+	for k := 0; k < 1000; k++ {
+		name := fmt.Sprintf(".fdel-trash-%d-%d", pid, time.Now().UnixNano()%1000000000+int64(k))
+		p := filepath.Join(parent, name)
+		ext, err := winapi.ToExtendedPath(p)
+		if err == nil {
+			if _, err := winapi.GetFileAttributes(ext); winapi.IsNotFoundErr(err) {
+				return p
+			}
+		}
+	}
+	return filepath.Join(parent, fmt.Sprintf(".fdel-trash-%d-%d", pid, time.Now().UnixNano()%1000000000))
 }
 
-// CollectStaleTrash 清理同级目录下以前残留的 .fdel-trash-<pid>-<seq> 目录。
-// 返回本次清理的目录路径列表与累计统计，由调用方负责写日志。
+// CollectStaleTrash 清理同级目录下以前残留的 .fdel-trash-<pid>-<seq> 目录（严格校验名称与黑名单）。
 func CollectStaleTrash(targetAbs string, opt Options) ([]string, *Stats) {
 	total := newStats()
 	var cleaned []string
@@ -475,6 +613,9 @@ func CollectStaleTrash(targetAbs string, opt Options) ([]string, *Stats) {
 			continue
 		}
 		p := filepath.Join(parent, e.Name())
+		if _, serr := safety.CheckTrashTarget(p); serr != nil {
+			continue
+		}
 		ext, err := winapi.ToExtendedPath(p)
 		if err != nil {
 			continue

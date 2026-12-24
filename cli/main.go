@@ -26,47 +26,67 @@ import (
 const version = "1.7.0"
 
 func printUsage() {
-	fmt.Printf(`fdel v%s — Windows 原生并行极速删除工具（专治 node_modules / venv / .git）
+	fmt.Printf("fdel v%s — Windows 快速删除工具\n\n", version)
 
-用法:
-  fdel [选项] 目录1 [目录2 ...]        并行删除一个或多个目录
-  fdel                                查看帮助
-  （可以把文件夹或文件拖到 fdel.exe 图标上：会先列出完整路径与详情并二次确认，确认后才删并实时显示进度）
+	fmt.Print(`用法:
+  fdel [选项] 目录1 [目录2 ...]   并行删除一个或多个目录/文件
+  fdel -- 目录1 [目录2 ...]       用 -- 分隔选项与路径（删除以 - 开头的目录名时使用）
 
-常用选项:
-  -d, --detach         【秒释放模式】先把目录同卷改名移走、立刻返回（可马上重新 npm install），
-                       再由后台隐藏子进程慢慢清理真实文件（自动耐心重试被临时占用的文件）。
-  -n, --dry-run        只枚举统计、不删除，查看文件数、大小和纯枚举速度。
-  -j, --workers N      并发线程数（默认 %d；按逻辑核数/2 并限制在 3~8 之间，避免 NTFS 锁竞争）
-      --engine MODE    删除引擎：ntrel（默认，NtOpenFile 父目录相对删除，对应 Linux unlinkat 模型，最快）
-                       win32（传统 DeleteFileW 全路径删除，兼容对比用）、posix（句柄忽略只读删除）
-  -r, --retries N      遇到文件被临时占用时的前台重试次数（默认 2；绝不无脑长退避卡死）
-      --clean-trash    顺便清理同级目录下以前遗留的 .fdel-trash-* 后台垃圾目录
-      --allow-dot      允许删除 "." 等非常规目标（默认拒绝防止手滑）
-  -i, --interactive    交互确认模式：删除前列出目标详情并二次确认（拖拽到图标时自动启用）
-  -q, --quiet          静默模式：屏幕只输出错误（注意：审计日志仍然会写文件）
-      --json           输出 JSON 统计到屏幕（审计日志仍写文件，不会污染屏幕 JSON）
+  也可以把文件夹或文件直接拖到 fdel.exe 图标上：
+  会先列出完整路径与大小详情，经二次确认后才开始删除，并实时显示进度。
 
-日志配置（默认始终写日志到持久目录，不会被 Temp 清理）:
-  默认日志路径: fdel.exe 所在目录下的 logs\fdel.log（若 exe 目录无写权限回退 %%LOCALAPPDATA%%\fdel\logs\fdel.log）
-  修改日志路径优先级（从高到低）:
-    1) 命令行参数 -l "路径" 或 --log-file "路径"
-    2) 环境变量 FDEL_LOG_FILE（适合永久自定义默认位置）
-    3) 上述默认持久目录
-  其它说明:
-    - 所有运行、取消、统计、拒绝、后台清理都写入同一日志；每条事件实时追加写盘。
-    - 超过 10MB 自动轮转为 fdel.log.old；--log 参数保留兼容（不加它也始终写日志）。
+`)
 
-工程化构建:
-  go build -o fdel.exe ./cmd/fdel
-  或直接双击运行 scripts\build.bat（自动执行 vet + 单元测试 + 编译）
+	// 分组选项：label 固定按 20 字符宽度对齐（均为纯 ASCII），说明统一从第 24 列开始，续行对齐到同一列
+	opt := func(label, desc string) {
+		fmt.Printf("  %-20s  %s\n", label, desc)
+	}
+	cont := func(desc string) {
+		fmt.Printf("  %-20s  %s\n", "", desc)
+	}
 
-示例:
-  fdel node_modules .venv venv
-  fdel -d --log node_modules && npm install    # 秒释放，前台与后台记录都进同一日志
-  fdel -l "D:\logs\fdel.log" node_modules      # 指定日志文件路径
-  fdel --dry-run node_modules                  # 只统计不删，日志照样记录
-`, version, walker.DefaultWorkers())
+	opt("-d, --detach", "秒释放模式：先同卷改名移走让原路径立即空出（可马上重新安装依赖），")
+	cont("真实文件由后台隐藏子进程慢慢清理（自动耐心重试被临时占用的文件）。")
+	opt("-n, --dry-run", "只统计不删除：查看文件数、目录数、链接数、逻辑大小和纯枚举速度。")
+	opt("-j, --workers N", fmt.Sprintf("并发线程数（默认 %d：逻辑核数的一半，限制在 3~8 之间）。", walker.DefaultWorkers()))
+	opt("--engine MODE", "删除引擎：")
+	cont("ntrel（默认）  相对句柄删除（类 unlinkat 模型，最快）")
+	cont("win32         传统 DeleteFileW 全路径删除（兼容对比用）")
+	cont("posix         句柄删除并忽略只读属性（适合只读文件）")
+
+	opt("-i, --interactive", "交互确认模式：删除前列出目标详情并二次确认（拖拽图标时自动开启）。")
+	opt("-r, --retries N", "遇到文件占用时的前台重试次数（默认 2，毫秒级退避不卡死）。")
+	opt("--clean-trash", "顺便清理同级目录下以前遗留的 .fdel-trash-* 后台垃圾目录。")
+	opt("-q, --quiet", "静默模式：屏幕只输出错误（注意：审计日志仍然写文件）。")
+	opt("--json", "输出 JSON 结果到屏幕（含 errors/elapsed_ms，日志仍写文件）。")
+	opt("-l, --log-file PATH", "指定审计日志文件路径（长参数 --log-file 与短参数 -l 等效）。")
+	opt("--log", "兼容保留参数：日志现在始终记录，加不加效果相同。")
+	opt("--version", "显示版本号。")
+
+	fmt.Print(`
+
+安全与退出码:
+  - 敏感目录（磁盘根、Windows/System32、用户主目录根、当前工作目录）一律拒绝（退出码 1），
+    并提示用户手动修改目录名后重试；敏感保护没有任何参数可以绕过。
+  - 符号链接 / Junction 只删除链接本身，绝不删除链接指向的真实目录。
+  - 永久删除不进回收站；个别文件被占用未删净时默认仍返回退出码 0，
+    脚本如需严格判断请使用 --json 检查输出中的 errors 字段。
+  - 安全警示：切勿传入不可信路径或拼接外部参数；不要在不可信进程可并发改写
+    目录结构的场景下运行（TOCTOU 固有风险，详见 README 安全声明）。
+
+`)
+
+	fmt.Println("示例:")
+	ex := func(cmd, desc string) {
+		fmt.Printf("  %-40s  %s\n", cmd, desc)
+	}
+	ex("fdel node_modules .venv venv", "并行删除多个目录")
+	ex("fdel -d node_modules && npm install", "秒释放原目录后立即安装依赖")
+	ex("fdel --dry-run node_modules", "只统计大小和文件数，不删除")
+	ex("fdel -i node_modules", "先列出详情并二次确认后再删")
+	ex(`fdel -l "D:\logs\fdel.log" node_modules`, "指定本次日志写入的自定义路径")
+	ex("fdel --engine win32 node_modules", "使用传统 DeleteFileW 引擎删除")
+	ex("fdel --json node_modules", "输出 JSON 结果，方便脚本调用")
 }
 
 func main() {
@@ -84,7 +104,6 @@ func main() {
 		retries     = flag.Int("r", 2, "瞬时占用重试次数")
 		retriesLong = flag.Int("retries", -1, "瞬时占用重试次数（同 -r）")
 		cleanTrash  = flag.Bool("clean-trash", false, "清理同级遗留 .fdel-trash-* 目录")
-		allowDot    = flag.Bool("allow-dot", false, "允许删除当前目录等非常规目标")
 		quiet       = flag.Bool("q", false, "静默模式")
 		quietLong   = flag.Bool("quiet", false, "静默模式（同 -q）")
 		jsonOut     = flag.Bool("json", false, "以 JSON 格式输出统计结果（方便脚本调用）")
@@ -171,8 +190,8 @@ func main() {
 	interactiveMode := !*jsonOut && (explorerLaunch || *interact || *interactLng)
 	if interactiveMode {
 		log.Event("模式", "进入交互确认模式，等待用户二次确认...")
-		choice := ui.RunInteractiveConfirm(args, log)
-		if choice == "" {
+		confirmedTargets, choice := ui.RunInteractiveConfirm(args, log)
+		if choice == "" || len(confirmedTargets) == 0 {
 			log.Event("结束", "主程序退出（用户取消删除），未删除任何目标")
 			if !*jsonOut && !q {
 				fmt.Printf("操作日志已写入: %s\n", resolvedLogPath)
@@ -181,6 +200,8 @@ func main() {
 			return
 		}
 		useDetach = (choice == "d")
+		// 使用确认界面最终核定的目标列表执行（包含用户改名重试输入的新路径，且已剔除敏感拦截项）
+		args = confirmedTargets
 	} else {
 		log.Event("模式", "非交互模式直接执行（未弹确认界面）")
 	}
@@ -203,10 +224,11 @@ func main() {
 	showLiveProgress := interactiveMode && !q
 
 	for i, rawTarget := range args {
-		absPath, err := safety.CheckTargetSafety(rawTarget, *allowDot)
+		absPath, err := safety.CheckTargetSafety(rawTarget)
 		if err != nil {
-			log.Event("拒绝", "安全策略拒绝处理第 %d 个目标 | 原始输入: %s | 原因: %v", i+1, rawTarget, err)
-			fmt.Fprintf(os.Stderr, "[拒绝] %s: %v\n", rawTarget, err)
+			log.Event("安全拦截", "安全策略拒绝处理第 %d 个目标 | 原始输入: %s | 原因: %v", i+1, rawTarget, err)
+			fmt.Fprintf(os.Stderr, "[安全拦截] 目标 %s 未被处理，原因：%v\n", rawTarget, err)
+			fmt.Fprintln(os.Stderr, safety.SensitiveRetryAdvice)
 			hadFatal = true
 			continue
 		}
@@ -446,6 +468,9 @@ func spawnBackgroundCleaner(trashPaths []string, logPath string) error {
 	args = append(args, trashPaths...)
 
 	cmd := exec.Command(exe, args...)
+	// 安全关键：内部令牌仅通过环境变量传递，绝不出现在命令行参数里，防止外部参数注入伪造后台模式
+	token := safety.GenerateInternalToken()
+	cmd.Env = append(os.Environ(), "FDEL_BG_TOKEN="+token)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
 		HideWindow:    true,
@@ -456,24 +481,38 @@ func spawnBackgroundCleaner(trashPaths []string, logPath string) error {
 	return cmd.Process.Release()
 }
 
+// runBackgroundTrash 后台清理子进程入口。
+// 双重防线（对应不可信参数注入威胁模型）：
+//  1) 必须携带父进程通过环境变量传入的有效令牌（外部仅能注入命令行参数时无法提供该环境令牌）；
+//  2) 每个待清理目录都必须通过安全黑名单检查且目录名严格为 .fdel-trash-<数字>-<数字>，
+//     任何外部伪造的普通目录路径都直接整体拒绝执行（不删除任何文件），并返回非零退出码。
 func runBackgroundTrash(trashPaths []string, opt walker.Options, log *logger.Logger) int {
 	opt.OnProgress = nil
+	if !safety.IsInternalTokenEnvValid(os.Getenv("FDEL_BG_TOKEN")) {
+		log.Event("拒绝", "检测到 --internal-trash 缺少有效内部环境令牌，疑似外部参数注入，已整体拒绝执行")
+		fmt.Fprintln(os.Stderr, "[拒绝] 后台清理内部模式需要有效的内部令牌，已拒绝执行。")
+		return 2
+	}
+
+	var checkedTargets []string
+	targetSet := map[string]bool{}
 	dirSet := map[string]bool{}
 	for _, p := range trashPaths {
-		abs, err := filepath.Abs(p)
-		if err == nil {
-			dirSet[filepath.Dir(abs)] = true
+		abs, err := safety.CheckTrashTarget(p)
+		if err != nil {
+			log.Event("拒绝", "后台清理目标未通过安全校验，已整体拒绝执行 | 输入=%s | 原因=%v", p, err)
+			fmt.Fprintf(os.Stderr, "[拒绝] 后台清理拒绝非临时垃圾目录目标: %s（%v）\n", p, err)
+			return 3
 		}
-	}
-	targetSet := map[string]bool{}
-	var targets []string
-	for _, p := range trashPaths {
-		ext, err := winapi.ToExtendedPath(p)
+		dirSet[filepath.Dir(abs)] = true
+		ext, err := winapi.ToExtendedPath(abs)
 		if err == nil && !targetSet[ext] {
 			targetSet[ext] = true
-			targets = append(targets, ext)
+			checkedTargets = append(checkedTargets, ext)
 		}
 	}
+
+	var targets []string = checkedTargets
 	for dir := range dirSet {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -481,6 +520,10 @@ func runBackgroundTrash(trashPaths []string, opt walker.Options, log *logger.Log
 		}
 		for _, e := range entries {
 			if !safety.IsOurTrashName(e.Name()) {
+				continue
+			}
+			// 顺带归并的历史残留目录同样过一遍严格校验
+			if _, serr := safety.CheckTrashTarget(filepath.Join(dir, e.Name())); serr != nil {
 				continue
 			}
 			ext, err := winapi.ToExtendedPath(filepath.Join(dir, e.Name()))

@@ -1,9 +1,9 @@
 # 统一文本换行策略：仓库内使用 LF，Windows 批处理文件保留 CRLF
 * text=auto
 *.go text eol=lf
-*.py text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
 *.md text eol=lf
 go.mod text eol=lf
 *.bat text eol=crlf
+*.ico binary
