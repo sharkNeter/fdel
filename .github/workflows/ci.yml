@@ -38,10 +38,30 @@ jobs:
           CGO_ENABLED: '0'
 
       - name: Interactive end-to-end tests
-        run: python scripts/test_interactive.py
+        run: |
+          set +e
+          python scripts/test_interactive.py 2>&1 | tee "$RUNNER_TEMP/interactive_test.log"
+          code=${PIPESTATUS[0]}
+          {
+            echo "## Interactive E2E Tests (exit=$code)"
+            echo '```text'
+            cat "$RUNNER_TEMP/interactive_test.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $code
 
       - name: Audit logging end-to-end tests
-        run: python scripts/test_logging.py
+        run: |
+          set +e
+          python scripts/test_logging.py 2>&1 | tee "$RUNNER_TEMP/logging_test.log"
+          code=${PIPESTATUS[0]}
+          {
+            echo "## Audit Logging E2E Tests (exit=$code)"
+            echo '```text'
+            cat "$RUNNER_TEMP/logging_test.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $code
 
       - name: Upload fdel.exe artifact
         uses: actions/upload-artifact@v4

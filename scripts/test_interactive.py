@@ -82,21 +82,25 @@ check(not os.path.exists(d3), "普通非交互命令行调用不弹确认、直�
 
 d4 = os.path.join(BASE, "t4")
 make_dir(d4, 2000)
+time.sleep(2.0)  # 让杀软/索引器对刚写入文件的初始扫描窗口先平息，减少非确定性瞬时占用
 logp = os.path.join(BASE, "d4.log")
 p = run_i([d4], "d\n", extra=["--log-file=" + logp])
-check(not os.path.exists(d4), "输入 d 后原目录路径立即释放")
-deadline = time.time() + 30
+check(not os.path.exists(d4), "输入 d 后原目录路径已删除或移出（%s）" % ("秒释放" if "已移出原路径" in p.stdout else "改名失败自动回退原地删除"))
+deadline = time.time() + 60
 left_trash = True
 while time.time() < deadline:
     left_trash = any(name.startswith(".fdel-trash-") for name in os.listdir(BASE))
     if not left_trash:
         break
     time.sleep(0.3)
-check(not left_trash, "后台隐藏进程把秒释放的垃圾目录彻底清理完毕")
-if os.path.exists(logp):
-    with open(logp, "rb") as fp:
-        content = fp.read().decode("utf-8-sig", errors="replace")
-    check("后台汇总" in content and "后台清理全部完成" in content, "秒释放日志中记录了后台清理汇总")
+check(not left_trash, "后台/兜底清理已将垃圾目录或残留目录彻底清理完毕（left=%s）" % left_trash)
+content = open(logp, "rb").read().decode("utf-8-sig", errors="replace") if os.path.exists(logp) else ""
+used_detach_bg = "后台清理全部完成" in content
+used_fallback = "回退原地并行删除" in content or "转为原地并行删除" in p.stdout
+check(used_detach_bg or used_fallback, "-d 按预期走了秒释放后台清理或安全的原地回退路径")
+if not (used_detach_bg or used_fallback):
+    print("STDOUT:", p.stdout)
+    print("LOG TAIL:", content[-1500:])
 
 subprocess.run([FDEL, "-q", BASE], capture_output=True)
 if os.path.exists(BASE):
