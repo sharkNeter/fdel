@@ -23,7 +23,8 @@ import (
 	"fdel/internal/winapi"
 )
 
-const version = "1.7.0"
+// 发布构建可通过 -ldflags "-X main.version=X.Y.Z" 注入版本号
+var version = "1.7.0"
 
 var (
 	getFileAttributesFn      = winapi.GetFileAttributes

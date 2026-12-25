@@ -6,6 +6,8 @@
   <img src="https://img.shields.io/badge/license-MIT-green" alt="License">            
 </p>
 
+预编译版本与 SHA-256 校验文件见 [Releases](https://github.com/sharkNeter/fdel/releases)。
+
 `fdel` 是一个专为 Windows 平台设计的快速删除工具，专门针对 **`node_modules`、`.venv` / `venv`、`target`** 这类“文件多、目录深、碎文件海量”的场景设计。
 
 ---
@@ -48,6 +50,8 @@
 ---
 
 ## 使用方法
+
+![](assets/image-20261225-163013-63cd199c.png)
 
 ### 1. 拖拽到图标（交互确认模式）
 
@@ -192,7 +196,7 @@ fdel --dry-run node_modules
 ├── assets/fdel.ico            # 图标
 ├── tests/                     # 端到端黑盒测试（交互确认、日志、图标资源、别名保护与内部模式拒绝等）
 ├── scripts/build.bat          # 一键构建脚本（vet + 测试 + 编译 + 嵌入图标）
-└── .github/workflows/         # GitHub Actions CI（windows-latest，纯 Go 工具链）
+└── .github/workflows/         # GitHub Actions：ci.yml（测试/构建）与 release.yml（推送 v* 标签自动发布）
 ```
 
 ---
