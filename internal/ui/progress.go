@@ -36,7 +36,17 @@ func NewProgressDisplay(label string, enabled bool) (func(walker.ProgressSnapsho
 	}
 	stop := func() {
 		p.mu.Lock()
-		fmt.Printf("\r%s\r", strings.Repeat(" ", p.lastCols+4))
+		// 清屏空格数不得超过控制台可用列宽，防止超出窗口宽度折行后 \r 无法回到原行留下空行（刷屏隐患）
+		maxW := consoleUsableWidth()
+		clearCols := p.lastCols + 2
+		if clearCols > maxW {
+			clearCols = maxW
+		}
+		if clearCols < 1 {
+			clearCols = 1
+		}
+		fmt.Printf("\r%s\r", strings.Repeat(" ", clearCols))
+		p.lastCols = 0
 		p.mu.Unlock()
 	}
 	return onUpdate, stop

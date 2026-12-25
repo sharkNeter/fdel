@@ -43,23 +43,179 @@ func TestSafetyGuardsNoBypass(t *testing.T) {
 		t.Fatalf("Windows\\Temp 普通子目录不应被精确根保护误拦: %v", err)
 	}
 
-	// 验证重试指引文案包含“修改目录名”与“不可绕过”核心提示
-	if !strings.Contains(SensitiveRetryAdvice, "修改目录名") || !strings.Contains(SensitiveRetryAdvice, "绕过") {
-		t.Fatal("敏感目录重试建议文案缺少手动改名与不可绕过提示")
+	// 桌面目录本身必须拦截，桌面内的普通子文件/子目录不误拦
+	desktopChecked := false
+	for _, dp := range desktopPaths() {
+		if _, err := CheckTargetSafety(dp); err == nil {
+			t.Fatalf("应当拒绝删除桌面目录本身: %s", dp)
+		}
+		desktopChecked = true
+	}
+	if !desktopChecked {
+		t.Fatal("desktopPaths 不应为空")
+	}
+	homeDir, _ := os.UserHomeDir()
+	if _, err := CheckTargetSafety(filepath.Join(homeDir, "Desktop", "some_folder")); err != nil {
+		t.Fatalf("桌面下的普通子目录不应被误拦: %v", err)
+	}
+
+	// 验证每类敏感拦截都提供“简短原因 + 对应提示”，且不重复冗长路径套话
+	if _, err := CheckTargetSafety(`C:\`); err != nil {
+		r, tip := DescribeError(err)
+		if r == "" || tip == "" || strings.Contains(r, "C:\\") {
+			t.Fatalf("敏感错误应返回简短原因和对应提示: reason=%q tip=%q", r, tip)
+		}
+	}
+}
+
+func TestSafetyBypassVariantsAndExtraFolders(t *testing.T) {
+	sysRoot := os.Getenv("SystemRoot")
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+
+	// 1) 路径变体绕过全部应拒绝
+	variants := []string{
+		`\\?\` + filepath.Join(sysRoot),          // 扩展长度路径前缀绕过
+		filepath.Join(sysRoot, "System32") + `.`, // 组件尾部点绕过
+		filepath.Join(sysRoot, "System32") + ` `, // 组件尾部空格绕过
+		`. `,                                     // 点后带空格视为当前目录
+		`.. `,                                    // 点两点后带空格视为上级目录
+		`C:`,                                     // 裸盘符在 Windows 代表 C 盘当前目录而非根目录，拒绝歧义输入
+		`d:`,
+	}
+	for _, v := range variants {
+		if got, err := CheckTargetSafety(v); err == nil {
+			t.Fatalf("路径变体绕过未被拦截: input=%q -> returned %q", v, got)
+		}
+	}
+
+	// 8.3 短文件名绕过测试（若目标短路径在本机真实存在则必须拦截）
+	if _, err := os.Stat(`C:\PROGRA~1`); err == nil {
+		if got, err := CheckTargetSafety(`C:\PROGRA~1`); err == nil {
+			t.Fatalf("8.3 短名 PROGRA~1 绕过了 Program Files 保护: returned %q", got)
+		}
+	}
+	if _, err := os.Stat(`C:\WINDOW~1`); err == nil {
+		if got, err := CheckTargetSafety(`C:\WINDOW~1`); err == nil {
+			t.Fatalf("8.3 短名 WINDOW~1 绕过了 Windows 保护: returned %q", got)
+		}
+	}
+
+	// 2) 新增已知个人文件夹根本身拦截 + 其下普通文件/子目录放行
+	home, _ := os.UserHomeDir()
+	for _, sub := range []string{"Documents", "Downloads", "Pictures"} {
+		root := filepath.Join(home, sub)
+		if _, err := CheckTargetSafety(root); err == nil {
+			t.Fatalf("个人文件夹根本身应被拦截: %s", root)
+		}
+		inner := filepath.Join(root, "user_item_1")
+		if _, err := CheckTargetSafety(inner); err != nil {
+			t.Fatalf("个人文件夹内部具体子项不应被误拦: %s -> %v", inner, err)
+		}
+	}
+
+	// 3) AppData 根本身拦截，但 Temp 子目录必须放行
+	la := os.Getenv("LOCALAPPDATA")
+	if la != "" {
+		if _, err := CheckTargetSafety(la); err == nil {
+			t.Fatalf("LocalAppData 根本身应被拦截: %s", la)
+		}
+		if _, err := CheckTargetSafety(filepath.Join(la, "Temp")); err != nil {
+			t.Fatalf("LocalAppData\\Temp 子目录不应被误拦: %v", err)
+		}
+	}
+	if _, err := CheckTargetSafety(filepath.Join(sysRoot, "SysWOW64")); err == nil {
+		t.Fatal("SysWOW64 根本身应被拦截")
+	}
+	if od := os.Getenv("OneDrive"); od != "" {
+		if _, err := CheckTargetSafety(od); err == nil {
+			t.Fatalf("OneDrive 根目录应被拦截: %s", od)
+		}
 	}
 }
 
 func TestTrashNameStrictness(t *testing.T) {
-	good := []string{".fdel-trash-1234-0", ".fdel-trash-1-99999"}
-	bad := []string{".fdel-trash-backup", ".fdel-trash-1-2-3", ".fdel-trash-abc-1", ".fdel-trash-", ".fdel-trash-1-a"}
+	good := []string{
+		".fdel-trash-node_modules-1234-0",
+		".fdel-trash-1-99999-0", // 原名段叫 "1" 也合法（非空标签 + 末尾两段纯数字）
+		".fdel-trash-my-proj-1-99999",
+		".fdel-trash-.git-88-3",
+	}
+	bad := []string{
+		".fdel-trash-1234-0",  // 旧格式无原名段，严格拒绝
+		".fdel-trash-backup",  // 无数字段
+		".fdel-trash-1-2-3-a", // 末段非数字
+		".fdel-trash-abc-1",   // 缺 pid 数字段
+		".fdel-trash-",        // 空
+		".fdel-trash-1-a",     // 无原名段
+		".fdel-trash-..-1-2",  // 原名段为 .. 非法
+		`.fdel-trash-a\b-1-2`, // 原名段含路径分隔符非法
+		".fdel-trash-..-1",    // 无原名段
+		".fdel-trash- -1-2",   // 原名段只有空格
+		"important_user_data", // 普通用户目录
+	}
 	for _, g := range good {
 		if !IsOurTrashName(g) {
-			t.Fatalf("应当识别为工具垃圾目录: %s", g)
+			t.Fatalf("应当识别为工具改名临时目录: %s", g)
 		}
 	}
 	for _, b := range bad {
 		if IsOurTrashName(b) {
-			t.Fatalf("不应识别为工具垃圾目录（防误删用户目录）: %s", b)
+			t.Fatalf("不应识别为工具改名临时目录（防误删用户目录）: %s", b)
 		}
+	}
+}
+
+func TestSafetyAncestorAndExeDirProtection(t *testing.T) {
+	// 1) 程序自身所在目录必须拦截
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exeDir := filepath.Dir(exe)
+	if _, err := CheckTargetSafety(exeDir); err == nil {
+		t.Fatalf("应当拒绝删除程序自身所在目录: %s", exeDir)
+	} else if !strings.Contains(err.Error(), "程序自身所在目录") {
+		t.Fatalf("程序自身目录拦截原因文案不符: %v", err)
+	}
+	// 但 exeDir 里的普通子目录不应被拦截
+	if _, err := CheckTargetSafety(filepath.Join(exeDir, "some_normal_subdir")); err != nil {
+		t.Fatalf("程序所在目录下的普通子目录不应被误拦: %v", err)
+	}
+
+	// 2) 上级目录保护：把进程 CWD 临时切到临时目录下的 a/b/c，验证 "."、".." 以及 a、b 绝对路径全部拦截，兄弟目录放行
+	base := t.TempDir()
+	a := filepath.Join(base, "a")
+	b := filepath.Join(a, "b")
+	c := filepath.Join(b, "c")
+	sibling := filepath.Join(a, "sibling_dir")
+	siblingLikePrefix := filepath.Join(a, "b_plus_sibling") // 测试名字以 b 开头但不是上级
+	for _, d := range []string{c, sibling, siblingLikePrefix} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldWd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(c); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = os.Chdir(oldWd)
+	}()
+
+	for _, target := range []string{".", "..", b, a, base} {
+		if _, err := CheckTargetSafety(target); err == nil {
+			t.Fatalf("当前工作目录本身或上级目录应被拦截: %s", target)
+		}
+	}
+	if _, err := CheckTargetSafety(sibling); err != nil {
+		t.Fatalf("上级目录下的兄弟子目录不应被误拦: %v", err)
+	}
+	if _, err := CheckTargetSafety(siblingLikePrefix); err != nil {
+		t.Fatalf("名字前缀相近的兄弟目录（b_plus_sibling）不应被前缀误拦: %v", err)
 	}
 }

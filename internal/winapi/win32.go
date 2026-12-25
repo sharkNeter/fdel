@@ -277,9 +277,14 @@ func RemoveLeaf(pExt string, attr uint32, engine string, sb *ScratchBuf) error {
 		return nil
 	}
 	if err == ErrAccessDenied {
-		if !isLink {
-			// 只对非链接调 SetFileAttributes（它会跟随符号链接改目标属性）
-			sa, _, _ := procSetFileAttributesW.Call(sb.ptr(pExt), uintptr(attr&^uint32(FileAttributeReadonly)))
+		// 调 SetFileAttributesW 前必须重读实时属性确认目标当前不是链接（防止窗口内被替换为链接后误改外部目标属性）
+		curAttr := attr
+		if realAttr, aerr := GetFileAttributes(pExt); aerr == nil {
+			curAttr = realAttr
+		}
+		if curAttr&FileAttributeReparsePoint == 0 {
+			// 仅对确认为普通非链接文件调 SetFileAttributes（它会跟随符号链接改目标属性）
+			sa, _, _ := procSetFileAttributesW.Call(sb.ptr(pExt), uintptr(curAttr&^uint32(FileAttributeReadonly)))
 			if sa != 0 {
 				r1, _, _ := procDeleteFileW.Call(sb.ptr(pExt))
 				if r1 != 0 {

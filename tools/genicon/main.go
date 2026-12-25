@@ -497,24 +497,29 @@ func injectICOIntoPE(exePath string, entries []icoEntry) error {
 // 因此当直接 os.Rename 失败时，先把旧 exe 改名到 .old 再让新文件落位，并对杀软扫描造成的瞬时占用做短重试。
 // 旧 .old 若仍被运行中进程占用则保留（下次构建/注入时自动清理），不影响已运行进程也不影响新文件。
 func replaceExeFile(tmpPath, exePath string) error {
-	oldPath := exePath + ".old"
+	primaryOld := exePath + ".old"
 	// 先尽力清理历史遗留的 .old（若未被占用则删除）
-	_ = os.Remove(oldPath)
+	_ = os.Remove(primaryOld)
 
 	var lastErr error
 	for attempt := 0; attempt < 6; attempt++ {
 		if attempt > 0 {
 			time.Sleep(120 * time.Millisecond)
-			_ = os.Remove(oldPath)
+			_ = os.Remove(primaryOld)
 		}
 		// 快路径：目标未运行时直接原子替换
 		if err := os.Rename(tmpPath, exePath); err == nil {
-			_ = os.Remove(oldPath)
+			_ = os.Remove(primaryOld)
 			return nil
 		} else {
 			lastErr = err
 		}
 
+		// 挑选本次挪开的备用位置（若 .old 被其它运行窗口占用则换带 pid 的唯一名）
+		oldPath := primaryOld
+		if _, err := os.Stat(oldPath); err == nil {
+			oldPath = fmt.Sprintf("%s.%d.old", exePath, os.Getpid())
+		}
 		// 回退路径：先把现有 exe 挪到 .old，再把新文件改名落位
 		if err := os.Rename(exePath, oldPath); err != nil {
 			lastErr = err

@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf16"
 
 	"fdel/internal/safety"
 	"fdel/internal/winapi"
@@ -294,10 +295,13 @@ func (o *Options) removeLeafRelRetry(hDir syscall.Handle, parentPath, name strin
 		}
 		if i >= o.Retries || !isTransient(err) {
 			childPath := parentPath + `\` + name
-			// 兜底删除链接时安全（不跟随链接）；普通文件若已变成链接，RemoveLeaf win32 路径对非重解析属性的目标调用需小心：
-			// 这里直接走 winapi 的句柄兜底前已保证普通文件走 SetFileAttributes，若外部换成链接会失败进入 removeByHandleDisposition（带 OPEN_REPARSE_POINT 只删链接）
-			if ferr := winapi.RemoveLeaf(childPath, attr, "win32", sb); ferr == nil || winapi.IsNotFoundErr(ferr) {
-				if attr&winapi.FileAttributeReparsePoint != 0 {
+			// 按路径兜底删除前重读实时属性，若已被替换为链接则按链接处理（RemoveLeaf 对链接只删链接本身不跟随）
+			curAttr := attr
+			if realAttr, aerr := winapi.GetFileAttributes(childPath); aerr == nil {
+				curAttr = realAttr
+			}
+			if ferr := winapi.RemoveLeaf(childPath, curAttr, "win32", sb); ferr == nil || winapi.IsNotFoundErr(ferr) {
+				if curAttr&winapi.FileAttributeReparsePoint != 0 {
 					atomic.AddInt64(&s.Links, 1)
 				} else {
 					atomic.AddInt64(&s.Files, 1)
@@ -571,11 +575,13 @@ func runParallelTree(rootTask *dirTask, opt Options, s *Stats) (bool, *Stats) {
 	return atomic.LoadInt64(&s.ErrCount) == 0 && atomic.LoadInt64(&s.DirNotEmpty) == 0, s
 }
 
-// NextTrashPath 生成同级目录下的临时垃圾目录名（严格 .fdel-trash-<纯数字>-<纯数字> 两段格式，同卷保证原子改名）。
+// NextTrashPath 生成同级目录下的临时改名目录路径（格式 .fdel-trash-<原目录名>-<pid>-<序号>）。
+// 目录名中包含原目录名方便辨认，严格满足 IsOurTrashName 校验；同目录改名保证同卷原子操作。
 func NextTrashPath(targetAbs string, pid, seq int) string {
 	parent := filepath.Dir(targetAbs)
+	label := SanitizeTrashLabel(filepath.Base(targetAbs))
 	for k := 0; k < 10000; k++ {
-		name := fmt.Sprintf(".fdel-trash-%d-%d", pid, seq*10000+k)
+		name := fmt.Sprintf(".fdel-trash-%s-%d-%d", label, pid, seq*10000+k)
 		p := filepath.Join(parent, name)
 		ext, err := winapi.ToExtendedPath(p)
 		if err != nil {
@@ -585,9 +591,9 @@ func NextTrashPath(targetAbs string, pid, seq int) string {
 			return p
 		}
 	}
-	// 兜底同样保持两段纯数字格式，兼容 IsOurTrashName 与后台清理校验
+	// 兜底同样保持“原名段 + 两段纯数字”格式，兼容 IsOurTrashName 与后台清理校验
 	for k := 0; k < 1000; k++ {
-		name := fmt.Sprintf(".fdel-trash-%d-%d", pid, time.Now().UnixNano()%1000000000+int64(k))
+		name := fmt.Sprintf(".fdel-trash-%s-%d-%d", label, pid, time.Now().UnixNano()%1000000000+int64(k))
 		p := filepath.Join(parent, name)
 		ext, err := winapi.ToExtendedPath(p)
 		if err == nil {
@@ -596,12 +602,44 @@ func NextTrashPath(targetAbs string, pid, seq int) string {
 			}
 		}
 	}
-	return filepath.Join(parent, fmt.Sprintf(".fdel-trash-%d-%d", pid, time.Now().UnixNano()%1000000000))
+	return filepath.Join(parent, fmt.Sprintf(".fdel-trash-%s-%d-%d", label, pid, time.Now().UnixNano()%1000000000))
 }
 
-// CollectStaleTrash 清理同级目录下以前残留的 .fdel-trash-<pid>-<seq> 目录（严格校验名称与黑名单）。
+// SanitizeTrashLabel 把原目录名清洗为适合嵌入临时目录名的标签：
+// 替换 Windows 非法字符、去掉首尾点与空格、按 UTF-16 码元数截断（最多 60 码元），
+// 避免原目录名过长（如 200 字符）导致拼接后超过单路径组件 255 字符上限而使改名失败。
+func SanitizeTrashLabel(name string) string {
+	name = filepath.Base(name)
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r < 32:
+			b.WriteByte('_')
+		case strings.ContainsRune(`\/:*?"<>|`, r):
+			b.WriteByte('_')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	label := strings.Trim(b.String(), ". ")
+	u16 := utf16.Encode([]rune(label))
+	if len(u16) > 60 {
+		label = string(utf16.Decode(u16[:60]))
+	}
+	label = strings.Trim(label, ". ")
+	if label == "" {
+		return "dir"
+	}
+	return label
+}
+
+// CollectStaleTrash 清理同级目录下以前残留的 .fdel-trash-<原目录名>-<pid>-<序号> 目录（严格校验名称与黑名单）。
 func CollectStaleTrash(targetAbs string, opt Options) ([]string, *Stats) {
 	total := newStats()
+	if opt.DryRun {
+		// dry-run 只统计，不清理也不返回“已清理”列表，避免主程序打出误导性的“已顺手清理”日志
+		return nil, total
+	}
 	var cleaned []string
 	parent := filepath.Dir(targetAbs)
 	entries, err := os.ReadDir(parent)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"fdel/internal/logger"
@@ -16,7 +17,7 @@ import (
 func TestInternalTrashRejectsMissingToken(t *testing.T) {
 	t.Setenv("FDEL_BG_TOKEN", "") // 无有效令牌
 	base := t.TempDir()
-	trashDir := filepath.Join(base, ".fdel-trash-12345-1")
+	trashDir := filepath.Join(base, ".fdel-trash-node_modules-12345-1")
 	os.MkdirAll(trashDir, 0755)
 	os.WriteFile(filepath.Join(trashDir, "data.js"), []byte("keep"), 0644)
 
@@ -56,7 +57,7 @@ func TestInternalTrashRejectsArbitraryPathEvenWithToken(t *testing.T) {
 func TestInternalTrashValidTokenAndTrashDirWorks(t *testing.T) {
 	t.Setenv("FDEL_BG_TOKEN", safety.GenerateInternalToken())
 	base := t.TempDir()
-	trashDir := filepath.Join(base, ".fdel-trash-99999-7")
+	trashDir := filepath.Join(base, ".fdel-trash-my_proj-99999-7")
 	os.MkdirAll(filepath.Join(trashDir, "sub"), 0755)
 	for i := 0; i < 20; i++ {
 		os.WriteFile(filepath.Join(trashDir, "sub", fmt.Sprintf("x%d.js", i)), []byte("x"), 0644)
@@ -76,8 +77,29 @@ func TestInternalTrashValidTokenAndTrashDirWorks(t *testing.T) {
 }
 
 func TestNextTrashPathMatchesStrictNameRule(t *testing.T) {
-	p := walker.NextTrashPath(filepath.Join(t.TempDir(), "node_modules"), 12345, 1)
+	base := t.TempDir()
+	p := walker.NextTrashPath(filepath.Join(base, "node_modules"), 12345, 1)
 	if !safety.IsOurTrashName(filepath.Base(p)) {
 		t.Fatalf("NextTrashPath 生成的目录名未通过严格命名规则: %s", filepath.Base(p))
+	}
+	if !strings.Contains(filepath.Base(p), "node_modules") {
+		t.Fatalf("临时改名目录名必须包含原目录名方便辨认: %s", filepath.Base(p))
+	}
+
+	// 超长中文目录名：标签应截断、合法且不以点/空格结尾，组件总长不超 Windows 255 限制
+	longName := strings.Repeat("很长目录名.", 40) + ".git"
+	p2 := walker.NextTrashPath(filepath.Join(base, longName), 12345, 2)
+	bn := filepath.Base(p2)
+	if !safety.IsOurTrashName(bn) || !strings.Contains(bn, "很长目录名") {
+		t.Fatalf("超长原名生成的临时目录名不合法: %s", bn)
+	}
+	if len([]rune(bn)) > 100 {
+		t.Fatalf("临时目录名过长: %d", len([]rune(bn)))
+	}
+
+	// 原名本身带连字符与非法字符时也应合法
+	p3 := walker.NextTrashPath(filepath.Join(base, `my:bad*name-proj.`), 999, 3)
+	if !safety.IsOurTrashName(filepath.Base(p3)) || !strings.Contains(filepath.Base(p3), "my_bad_name-proj") {
+		t.Fatalf("含特殊字符原名清洗后不符合规则: %s", filepath.Base(p3))
 	}
 }

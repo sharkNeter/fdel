@@ -25,143 +25,117 @@ type previewItem struct {
 	note  string
 }
 
-// sensitiveBlock 记录一条被敏感目录保护拦截的输入及其原因。
+// sensitiveBlock 记录一条被敏感目录保护拦截的输入、简短原因与对应提示。
 type sensitiveBlock struct {
 	input  string
 	reason string
+	tip    string
 }
 
 // RunInteractiveConfirm 展示目标详情并等待用户二次确认。
 // 返回 (最终确认的目标绝对路径列表, 模式字符串)：
-//   - 模式为 "y"（立即并行删除）或 "d"（秒释放后删除）时，列表非空且已剔除所有敏感目录/用户取消项；
-//   - 模式为 ""（取消，默认回车/EOF 均取消）时，列表为 nil，调用方不得执行任何删除。
-// 若返回的确认列表里包含用户在“敏感目录重试提示”中现场输入的新路径，主程序必须使用该列表而非原始入参执行。
+//   - 模式为 "y"（立即并行删除）或 "d"（秒释放后删除）时，列表非空且已剔除敏感拦截项；
+//   - 模式为 ""（取消）时，列表为 nil，调用方不得执行任何删除。
+//     注意：取消路径已在本函数内完成一次“按回车退出”等待，调用方取消分支无需再次 pause。
 func RunInteractiveConfirm(rawArgs []string, log *logger.Logger) ([]string, string) {
-	SetConsoleTitle("fdel 快速删除工具 - 请确认")
+	SetConsoleTitle("fdel 快速删除工具 - 安全确认")
 
-	fmt.Println("==============================================================")
-	fmt.Println("  fdel — 快速删除工具（安全确认模式）")
-	fmt.Println("==============================================================")
+	fmt.Println("fdel — 安全删除确认")
+	fmt.Println("--------------------------------------------------------------")
 
-	// 共用一个 reader 处理“敏感目录重试输入”与最终“确认删除输入”，避免多个 bufio.Reader 争抢缓冲导致丢行
+	// 共用一个 reader 处理确认输入与退出回车，避免多个 bufio.Reader 争抢缓冲丢行
 	reader := bufio.NewReader(os.Stdin)
-	pendingRaw := append([]string(nil), rawArgs...)
 
-	const maxSensitiveRetries = 3
-	for attempt := 0; attempt <= maxSensitiveRetries; attempt++ {
-		items, sensBlocks, ordinarySkips := scanAndClassifyTargets(pendingRaw, log)
-		if len(items) == 0 && len(sensBlocks) == 0 {
-			_ = ordinarySkips
-			log.Event("结束", "交互模式无可处理的有效目标（仅非敏感跳过项），未删除任何文件")
-			fmt.Println()
-			fmt.Println("没有可删除的有效目标，程序结束。")
-			return nil, ""
-		}
-
-		// 打印敏感目录拦截提示（无论部分还是全部拦截都清晰说明原因与改名建议）
-		if len(sensBlocks) > 0 {
-			fmt.Println()
-			printSensitiveBlocks(sensBlocks, log)
-		}
-
-		// 全部有效目标都被敏感保护拦截了：进入“手动改名后输入新路径重试”环节
-		if len(items) == 0 {
-			if attempt >= maxSensitiveRetries {
-				log.Event("结束", "敏感目录改名重试次数已用完，仍未获得有效普通目标，安全退出")
-				fmt.Println("\n已达到最大重试次数，未执行任何删除操作，安全退出。")
-				return nil, ""
-			}
-			fmt.Println()
-			fmt.Println("------------------------------------------------------------")
-			fmt.Println("本次输入的目标均被敏感保护拦截，未删除任何内容。")
-			fmt.Println("请先在资源管理器中【手动修改目录名】后，把【新路径】粘贴到下面重试；")
-			fmt.Println("也可以直接输入另一个普通目录的完整路径。")
-			fmt.Println("（直接按回车或输入 n 取消退出，绝不触碰上述敏感目录。）")
-			fmt.Print("请输入新的目录路径（直接回车取消）: ")
-
-			line, _ := reader.ReadString('\n')
-			if !isStdinConsole() {
-				fmt.Println()
-			}
-			trimmed := strings.TrimSpace(line)
-			log.Event("重试", "用户在敏感目录拦截后尝试重试 | 输入新路径=%q", trimmed)
-
-			if trimmed == "" || strings.EqualFold(trimmed, "n") || strings.EqualFold(trimmed, "no") {
-				log.Event("确认", "用户在敏感目录重试提示中取消（输入=%q），未删除任何文件", line)
-				fmt.Println("已取消操作，没有删除或修改任何文件。")
-				return nil, ""
-			}
-			pendingRaw = []string{trimmed}
-			continue
-		}
-
-		// 存在正常可删除目标：展示详情并二次确认（若同时有敏感拦截，明确提示它们已被剔除）
-		if len(sensBlocks) > 0 {
-			fmt.Println()
-			fmt.Println("注：上述敏感目录已被自动剔除、不会执行删除；如想改删改名后的目录，请直接回车取消后手动改名再拖入。")
-		}
-
-		fmt.Printf("共 %d 个待处理目标：\n\n", len(items))
-		printPreviewItems(items)
-
-		fmt.Println()
-		fmt.Println("--------------------------------------------------------------")
-		var totalFiles, totalLinks int64
-		var totalSize uint64
-		for _, it := range items {
-			totalFiles += it.files
-			totalLinks += it.links
-			totalSize += it.size
-		}
-		fmt.Printf("  合计: %d 个文件、链接 %d 个，逻辑总大小约 %s\n", totalFiles, totalLinks, FormatBytes(int64(totalSize)))
-		fmt.Println("  警告：以上是直接从磁盘永久删除，不会放进回收站，删除后无法恢复！")
-		fmt.Println("--------------------------------------------------------------")
-		fmt.Println()
-		fmt.Println("请选择下一步操作（输入对应字母后按回车）：")
-		fmt.Println("  [y] 立即删除      —— 并行极速删除，实时显示删除进度")
-		fmt.Println("  [d] 秒释放后删除  —— 先移走让原位置立刻可用，后台慢慢删文件（推荐在装依赖前用）")
-		fmt.Println("  [n / 直接回车] 取消 —— 什么都不删除，安全退出（默认）")
-		fmt.Println()
-
-		fmt.Print("请输入选择 (y / d / n) [默认 n]: ")
-		line, _ := reader.ReadString('\n')
-		if !isStdinConsole() {
-			fmt.Println()
-		}
-		choice := strings.ToLower(strings.TrimSpace(line))
-
-		confirmedPaths := make([]string, len(items))
-		for i, it := range items {
-			confirmedPaths[i] = it.path
-		}
-
-		switch choice {
-		case "y", "yes":
-			log.Event("确认", "用户选择【立即删除】| 原始输入=%q | 确认目标列表=%s", line, strings.Join(confirmedPaths, " | "))
-			fmt.Println("已开始删除，请稍候（下方实时显示进度）...")
-			return confirmedPaths, "y"
-		case "d", "detach":
-			log.Event("确认", "用户选择【秒释放后删除】| 原始输入=%q | 确认目标列表=%s", line, strings.Join(confirmedPaths, " | "))
-			fmt.Println("已选择秒释放模式，正在立即移出目标目录...")
-			return confirmedPaths, "d"
-		default:
-			log.Event("确认", "用户选择【取消删除】（输入=%q，回车/取消/EOF 均视为取消）", line)
-			fmt.Println("已取消操作，没有删除任何文件。")
-			return nil, ""
+	// 先做纯内存安全预分类（不打印路径列表）：若没有任何可进入扫描的候选目标，直接精简显示拦截原因与提示
+	var preSensBlocks []sensitiveBlock
+	for _, raw := range rawArgs {
+		if _, err := safety.CheckTargetSafety(raw); err != nil {
+			reason, tip := safety.DescribeError(err)
+			log.Event("安全拦截", "交互预检拦截敏感/异常输入 | 原始=%s | 原因=%s", raw, reason)
+			preSensBlocks = append(preSensBlocks, sensitiveBlock{input: raw, reason: reason, tip: tip})
 		}
 	}
+	if len(preSensBlocks) == len(rawArgs) && len(rawArgs) > 0 {
+		printSensitiveBlocks(preSensBlocks)
+		log.Event("安全拦截", "全部目标均被敏感保护拦截（%d 项），回车取消退出", len(preSensBlocks))
+		return cancelAndWait(reader, log)
+	}
+
+	items, sensBlocks, _ := scanAndClassifyTargets(rawArgs, log)
+	if len(items) == 0 {
+		if len(sensBlocks) > 0 {
+			printSensitiveBlocks(sensBlocks)
+		} else {
+			fmt.Println("没有可删除的有效目标（路径不存在或无法访问），未执行任何操作。")
+		}
+		return cancelAndWait(reader, log)
+	}
+
+	// 部分目标正常、部分被拦截：敏感项仅说明原因和提示并自动跳过，只对正常目标做确认
+	if len(sensBlocks) > 0 {
+		printSensitiveBlocks(sensBlocks)
+		fmt.Println("以上受保护目录已自动跳过（不会删除），仅确认下方正常目标。")
+		fmt.Println()
+	}
+
+	fmt.Printf("共 %d 个待处理目标：\n\n", len(items))
+	printPreviewItems(items)
+
+	var totalFiles, totalLinks int64
+	var totalSize uint64
+	for _, it := range items {
+		totalFiles += it.files
+		totalLinks += it.links
+		totalSize += it.size
+	}
+	fmt.Println()
+	fmt.Printf("合计: %d 个文件、%d 个链接，逻辑大小约 %s（永久删除不进回收站）\n", totalFiles, totalLinks, FormatBytes(int64(totalSize)))
+	fmt.Println("  y = 立即删除   d = 秒释放后删除   n / 直接回车 = 取消（默认）")
+	fmt.Print("请输入选择 (y / d / n) [默认 n]: ")
+	line, _ := reader.ReadString('\n')
+	if !isStdinConsole() {
+		fmt.Println()
+	}
+	choice := strings.ToLower(strings.TrimSpace(line))
+
+	confirmedPaths := make([]string, len(items))
+	for i, it := range items {
+		confirmedPaths[i] = it.path
+	}
+
+	switch choice {
+	case "y", "yes":
+		log.Event("确认", "用户选择【立即删除】| 原始输入=%q | 确认目标列表=%s", line, strings.Join(confirmedPaths, " | "))
+		fmt.Println("开始并行删除...")
+		return confirmedPaths, "y"
+	case "d", "detach":
+		log.Event("确认", "用户选择【秒释放后删除】| 原始输入=%q | 确认目标列表=%s", line, strings.Join(confirmedPaths, " | "))
+		fmt.Println("开始对目录执行同目录改名腾出原路径...")
+		return confirmedPaths, "d"
+	default:
+		log.Event("确认", "用户选择【取消删除】（输入=%q，回车/取消/EOF 均视为取消）", line)
+		return cancelAndWait(reader, log)
+	}
+}
+
+// cancelAndWait 统一完成取消提示与一次回车等待（stdin 管道 EOF 时立即返回不阻塞）。
+// 审计日志照常写文件，但取消屏幕不再打印日志路径，保持最简界面。
+func cancelAndWait(reader *bufio.Reader, log *logger.Logger) ([]string, string) {
+	fmt.Print("已取消，未删除任何文件。按回车键退出...")
+	_, _ = reader.ReadString('\n')
+	fmt.Println()
+	log.Event("结束", "用户在确认阶段取消退出，未删除任何文件")
 	return nil, ""
 }
 
-func printSensitiveBlocks(blocks []sensitiveBlock, log *logger.Logger) {
-	fmt.Println("⚠ 以下输入属于受保护的【敏感目录】，已被安全拦截（绝不会删除）：")
+func printSensitiveBlocks(blocks []sensitiveBlock) {
+	fmt.Printf("安全拦截：以下 %d 项属于受保护目录（不会删除）：\n", len(blocks))
 	for _, b := range blocks {
-		fmt.Printf("  ✗ %s\n      原因：%s\n", b.input, b.reason)
+		fmt.Printf("  - %s\n", b.input)
+		fmt.Printf("    原因：%s\n", b.reason)
+		fmt.Printf("    提示：%s\n", b.tip)
 	}
-	fmt.Println("------------------------------------------------------------")
-	fmt.Print(safety.SensitiveRetryAdvice)
 	fmt.Println()
-	log.Event("安全拦截", "交互模式拦截敏感目录 %d 个（硬保护不可绕过）", len(blocks))
 }
 
 func printPreviewItems(items []previewItem) {
@@ -173,21 +147,18 @@ func printPreviewItems(items []previewItem) {
 			if it.links > 0 {
 				fmt.Printf(", %d 个链接", it.links)
 			}
-			fmt.Printf("  |  大小约: %s\n", FormatBytes(int64(it.size)))
-			fmt.Printf("       (%s)\n", it.note)
+			fmt.Printf("  |  大小约: %s（%s）\n", FormatBytes(int64(it.size)), it.note)
 		case "链接/Junction":
-			fmt.Printf("  [%d] [链接] %s\n", i+1, it.path)
-			fmt.Printf("       说明: %s\n", it.note)
+			fmt.Printf("  [%d] [链接] %s —— %s\n", i+1, it.path, it.note)
 		default:
 			fmt.Printf("  [%d] [文件] %s（大小: %s）\n", i+1, it.path, FormatBytes(int64(it.size)))
 		}
 	}
 }
 
-// scanAndClassifyTargets 先完整列出原始目标全名，再做安全分类与只读统计扫描。
+// scanAndClassifyTargets 先完整列出原始目标全名，再做安全分类与只读统计扫描（敏感项不做扫描直接拦截）。
 func scanAndClassifyTargets(rawArgs []string, log *logger.Logger) (items []previewItem, sensBlocks []sensitiveBlock, ordinarySkips []string) {
-	fmt.Println()
-	fmt.Printf("本次收到的原始目标（共 %d 项）：\n", len(rawArgs))
+	fmt.Printf("本次收到的目标（共 %d 项）：\n", len(rawArgs))
 	for i, raw := range rawArgs {
 		abs := raw
 		if a, err := safety.CheckTargetSafety(raw); err == nil {
@@ -195,17 +166,17 @@ func scanAndClassifyTargets(rawArgs []string, log *logger.Logger) (items []previ
 		}
 		fmt.Printf("  [%d] %s\n", i+1, abs)
 	}
-	log.Event("交互", "交互确认扫描开始，收到 %d 个原始目标：%s", len(rawArgs), strings.Join(rawArgs, " | "))
 	fmt.Println()
-	fmt.Println("开始只读扫描统计大小与文件数（不会删除任何内容）...")
+	log.Event("交互", "交互确认扫描开始，收到 %d 个原始目标：%s", len(rawArgs), strings.Join(rawArgs, " | "))
 
 	showProg := isStdoutConsole()
 
 	for scanIdx, raw := range rawArgs {
 		abs, err := safety.CheckTargetSafety(raw)
 		if err != nil {
-			log.Event("安全拦截", "交互扫描拦截敏感/异常输入 | 原始=%s | 原因=%v", raw, err)
-			sensBlocks = append(sensBlocks, sensitiveBlock{input: raw, reason: err.Error()})
+			reason, tip := safety.DescribeError(err)
+			log.Event("安全拦截", "交互拦截敏感/异常输入 | 原始=%s | 原因=%s", raw, reason)
+			sensBlocks = append(sensBlocks, sensitiveBlock{input: raw, reason: reason, tip: tip})
 			continue
 		}
 		ext, err := winapi.ToExtendedPath(abs)
@@ -218,7 +189,7 @@ func scanAndClassifyTargets(rawArgs []string, log *logger.Logger) (items []previ
 		if err != nil {
 			ordinarySkips = append(ordinarySkips, abs)
 			if winapi.IsNotFoundErr(err) {
-				fmt.Printf("  [跳过] %s（该路径已不存在）\n", abs)
+				fmt.Printf("  [跳过] %s（该路径不存在）\n", abs)
 			} else {
 				fmt.Printf("  [跳过] %s（无法访问: %v）\n", abs, err)
 			}
@@ -230,7 +201,7 @@ func scanAndClassifyTargets(rawArgs []string, log *logger.Logger) (items []previ
 		case attr&winapi.FileAttributeReparsePoint != 0:
 			it.kind = "链接/Junction"
 			it.links = 1
-			it.note = "只删除链接本身，不会删除它指向的真实文件夹"
+			it.note = "只删除链接本身，不删除指向的真实文件夹"
 			log.Event("统计", "交互扫描链接: %s（仅删除链接本身）", abs)
 		case attr&winapi.FileAttributeDirectory == 0:
 			it.kind = "文件"
@@ -241,7 +212,7 @@ func scanAndClassifyTargets(rawArgs []string, log *logger.Logger) (items []previ
 			log.Event("统计", "交互扫描单个文件: %s | 大小=%s", abs, FormatBytes(int64(it.size)))
 		default:
 			it.kind = "文件夹"
-			fmt.Printf("  -> 正在统计 [%d/%d]：%s\n", scanIdx+1, len(rawArgs), abs)
+			fmt.Printf("  正在只读统计 [%d/%d]：%s\n", scanIdx+1, len(rawArgs), abs)
 			t0 := time.Now()
 			onUpdate, stopProg := NewProgressDisplay("正在统计", showProg)
 			_, st := walker.DeleteSingleRoot(ext, walker.Options{
@@ -257,7 +228,7 @@ func scanAndClassifyTargets(rawArgs []string, log *logger.Logger) (items []previ
 			it.links = st.Links
 			it.size = uint64(st.Bytes)
 			scanDur := FormatDurationCN(time.Since(t0))
-			it.note = fmt.Sprintf("扫描用时 %s", scanDur)
+			it.note = fmt.Sprintf("统计用时 %s", scanDur)
 			log.Event("统计", "交互扫描文件夹完成 [%d/%d]: %s | 文件=%d 子目录=%d 链接=%d 大小=%s 扫描耗时=%s",
 				scanIdx+1, len(rawArgs), abs, it.files, it.dirs, it.links, FormatBytes(int64(it.size)), scanDur)
 		}

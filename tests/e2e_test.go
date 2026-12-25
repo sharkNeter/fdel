@@ -10,6 +10,7 @@ package e2e_test
 import (
 	"debug/pe"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -186,9 +187,9 @@ func TestE2E_Interactive(t *testing.T) {
 		d := filepath.Join(sb, "t1")
 		makeTree(t, d, 50)
 		r := runCapture(t, testBin, sb, "n\n", nil, "-i", d)
-		parts := strings.SplitN(r.Stdout, "开始只读扫描统计", 2)
+		parts := strings.SplitN(r.Stdout, "正在只读统计", 2)
 		if len(parts) < 2 || !strings.Contains(parts[0], d) {
-			t.Fatal("扫描前未显示完整路径")
+			t.Fatal("统计前未显示完整路径")
 		}
 	})
 
@@ -276,13 +277,13 @@ func TestE2E_Interactive(t *testing.T) {
 		var content string
 		for time.Now().Before(deadline) {
 			content = readLog(t, logp)
-			if strings.Contains(content, "后台清理全部完成") || strings.Contains(content, "原地并行删除") {
+			if strings.Contains(content, "后台清理全部完成") {
 				break
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
-		if !strings.Contains(content, "后台清理全部完成") && !strings.Contains(content, "原地并行删除") {
-			t.Fatalf("日志未记录秒释放后台或回退结果:\n%s", content)
+		if !strings.Contains(content, "后台清理全部完成") || !strings.Contains(content, ".fdel-trash-detach_me-") {
+			t.Fatalf("日志未记录秒释放后台结果或临时目录名未包含原目录名:\n%s", content)
 		}
 	})
 
@@ -299,33 +300,46 @@ func TestE2E_Interactive(t *testing.T) {
 		}
 	})
 
-	t.Run("12_sensitive_prompt_cancel_keeps_dir", func(t *testing.T) {
+	t.Run("12_sensitive_prompt_enter_cancel_keeps_dir", func(t *testing.T) {
 		prot := t.TempDir()
 		makeTree(t, prot, 20)
-		// 在 prot 中执行 fdel -i "." -> 当前目录属敏感保护 -> 提示改名重试 -> 回车取消
+		// 在 prot 中执行 fdel -i "." -> 敏感保护拦截 -> 只显示原因与对应提示 -> 直接回车取消退出
 		r := runCapture(t, testBin, prot, "\n", nil, "-i", ".")
 		if !exists(prot) || countFiles(prot) != 20 {
 			t.Fatal("取消后敏感目录内文件未完整保留")
 		}
-		if !strings.Contains(r.Stdout, "敏感目录") || !strings.Contains(r.Stdout, "修改目录名") || !strings.Contains(r.Stdout, "重试") {
-			t.Fatalf("缺少敏感目录改名重试提示:\n%s", r.Stdout)
+		for _, want := range []string{"安全拦截", "原因：", "提示：", "按回车键退出"} {
+			if !strings.Contains(r.Stdout, want) {
+				t.Fatalf("输出缺少 %q:\n%s", want, r.Stdout)
+			}
+		}
+		for _, bad := range []string{"请输入新的目录路径", "修改目录名", "当前保护上下文"} {
+			if strings.Contains(r.Stdout, bad) {
+				t.Fatalf("冗余提示不应再出现 %q:\n%s", bad, r.Stdout)
+			}
 		}
 	})
 
-	t.Run("13_sensitive_retry_new_path_only_deletes_new", func(t *testing.T) {
+	t.Run("13_sensitive_prompt_never_accepts_new_path", func(t *testing.T) {
 		base := t.TempDir()
 		prot := filepath.Join(base, "sensitive_cwd")
-		newDir := filepath.Join(base, "renamed_normal_dir")
+		newDir := filepath.Join(base, "another_normal_dir")
 		makeTree(t, prot, 20)
 		makeTree(t, newDir, 40)
 
-		// 第一轮 "." 被拦截 -> 输入新路径 -> 第二轮正常扫描 -> 输入 y 确认
-		r := runCapture(t, testBin, prot, newDir+"\ny\n", nil, "-i", ".")
-		if exists(newDir) {
-			t.Fatalf("改名重试并确认后新目录应被删除:\n%s", r.Stdout)
+		// 即使 stdin 里预先塞入了后续路径和 y，敏感全拦截也只读一次回车即退出，绝不读取或删除后续目标
+		r := runCapture(t, testBin, prot, "\n"+newDir+"\ny\n", nil, "-i", ".")
+		if r.ExitCode != 0 {
+			t.Fatalf("敏感全拦截回车取消应正常退出码 0，实际 %d:\n%s", r.ExitCode, r.Stdout)
+		}
+		if !exists(newDir) || countFiles(newDir) != 40 {
+			t.Fatalf("取消流程误删了后续路径对应的新目录！\n%s", r.Stdout)
 		}
 		if !exists(prot) || countFiles(prot) != 20 {
 			t.Fatal("原敏感目录被误删或文件丢失！")
+		}
+		if strings.Contains(r.Stdout, "请输入新的目录路径") || strings.Contains(r.Stdout, "正在只读统计") {
+			t.Fatalf("敏感全拦截不应出现路径重试或扫描:\n%s", r.Stdout)
 		}
 	})
 
@@ -340,8 +354,8 @@ func TestE2E_Interactive(t *testing.T) {
 		if countFiles(prot) != 15 {
 			t.Fatal("拒绝后敏感目录内文件丢失")
 		}
-		if !strings.Contains(r.Stderr, "修改目录名") || !strings.Contains(r.Stderr, "安全保护说明") {
-			t.Fatalf("CLI 敏感拒绝缺少手动改名重试建议:\n%s", r.Stderr)
+		if !strings.Contains(r.Stderr, "原因：") || !strings.Contains(r.Stderr, "提示：") {
+			t.Fatalf("CLI 敏感拒绝缺少简短原因与对应提示:\n%s", r.Stderr)
 		}
 	})
 }
@@ -422,6 +436,15 @@ func TestE2E_Logging(t *testing.T) {
 		r := runCapture(t, testBin, sb, "", nil, "-l", cLog3, "C:\\")
 		if r.ExitCode != 1 || !strings.Contains(readLog(t, cLog3), "安全策略拒绝处理") {
 			t.Fatalf("安全拒绝未写日志或退出码异常: exit=%d log=%s", r.ExitCode, readLog(t, cLog3))
+		}
+
+		// 桌面目录本身同样拒绝（返回退出码 1，绝不进入删除流程）
+		home, _ := os.UserHomeDir()
+		desktop := filepath.Join(home, "Desktop")
+		cLog4 := filepath.Join(sb, "desktop.log")
+		rDesk := runCapture(t, testBin, sb, "", nil, "-l", cLog4, desktop)
+		if rDesk.ExitCode != 1 || !strings.Contains(rDesk.Stderr, "桌面") || !strings.Contains(rDesk.Stderr, "提示：") {
+			t.Fatalf("桌面目录本身应被安全拦截: exit=%d stderr=%s", rDesk.ExitCode, rDesk.Stderr)
 		}
 	})
 
@@ -545,6 +568,193 @@ func TestE2E_IconResourceEmbedded(t *testing.T) {
 		t.Fatalf("资源类型不符合预期（期望 RT_ICON=3, RT_GROUP_ICON=14）: got %d, %d", firstType, secondType)
 	}
 	t.Log("图标资源验证通过：.rsrc 节存在，RT_ICON 与 RT_GROUP_ICON 均已正确嵌入被测 exe。")
+}
+
+// ==================== 四、-d 改名语义与新增敏感目录保护验证 ====================
+
+func TestE2E_DetachAndSafetyGuards(t *testing.T) {
+	t.Run("detach_rename_failure_no_fallback_no_delete", func(t *testing.T) {
+		sb := t.TempDir()
+		d := filepath.Join(sb, "busy_dir")
+		makeTree(t, d, 50)
+
+		// 模拟真实场景：目录内一个文件被以 GENERIC_READ 且不共享删除（不含 FILE_SHARE_DELETE）的方式占用，
+		// Windows NTFS 会拒绝父目录改名（对应资源管理器提示“文件夹正在使用中”）
+		lockedFile := filepath.Join(d, "sub", "deep", "f0.js")
+		p16, err := syscall.UTF16PtrFromString(lockedFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := syscall.CreateFile(p16, syscall.GENERIC_READ, syscall.FILE_SHARE_READ /* 不含 FILE_SHARE_DELETE */, nil, syscall.OPEN_EXISTING, syscall.FILE_ATTRIBUTE_NORMAL, 0)
+		if err != nil {
+			t.Fatalf("加锁文件失败: %v", err)
+		}
+		defer syscall.CloseHandle(h)
+
+		logp := filepath.Join(sb, "detach_fail.log")
+		r := runCapture(t, testBin, sb, "", nil, "-d", "-l", logp, d)
+		if r.ExitCode != 1 {
+			t.Fatalf("改名失败必须返回退出码 1，实际 %d\nstdout=%s\nstderr=%s", r.ExitCode, r.Stdout, r.Stderr)
+		}
+		if !exists(d) || countFiles(d) != 50 {
+			t.Fatalf("改名失败后严禁回退原地删除！目录存在=%v 剩余文件=%d", exists(d), countFiles(d))
+		}
+		if !strings.Contains(r.Stderr, "秒释放失败") || !strings.Contains(r.Stderr, "失败原因") {
+			t.Fatalf("stderr 未清晰报告秒释放改名失败原因:\n%s", r.Stderr)
+		}
+		if strings.Contains(r.Stdout, "原地并行删除") || strings.Contains(r.Stdout, "[完成]") {
+			t.Fatalf("改名失败后不应执行原地删除:\n%s", r.Stdout)
+		}
+		entries, _ := os.ReadDir(sb)
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".fdel-trash-") {
+				t.Fatalf("改名失败后不应留下临时目录: %s", e.Name())
+			}
+		}
+	})
+
+	t.Run("ancestor_parent_directory_blocked", func(t *testing.T) {
+		base := t.TempDir()
+		parentDir := filepath.Join(base, "proj_root")
+		cwdDir := filepath.Join(parentDir, "node_modules")
+		makeTree(t, cwdDir, 15)
+		markerInParent := filepath.Join(parentDir, "keep.txt")
+		os.WriteFile(markerInParent, []byte("important"), 0644)
+		logp := filepath.Join(base, "anc.log")
+
+		// 在 cwdDir 中传 ".."（指向 parentDir），应作为当前工作目录的上级被拦截
+		r := runCapture(t, testBin, cwdDir, "", nil, "-l", logp, "..")
+		if r.ExitCode != 1 {
+			t.Fatalf("上级目录 .. 必须返回退出码 1，实际 %d", r.ExitCode)
+		}
+		if !exists(markerInParent) || countFiles(cwdDir) != 15 {
+			t.Fatal("上级目录或当前目录内文件在拦截后丢失！")
+		}
+		if !strings.Contains(r.Stderr, "上级目录") {
+			t.Fatalf("stderr 应说明是上级目录拦截:\n%s", r.Stderr)
+		}
+
+		// 但 cwdDir 内部自己的普通子目录允许正常删除（保护不误伤子目录）
+		subInCwd := filepath.Join(cwdDir, "deep")
+		r2 := runCapture(t, testBin, cwdDir, "", nil, "-l", logp, subInCwd)
+		if r2.ExitCode != 0 || exists(subInCwd) {
+			t.Fatalf("当前目录下的普通子目录应允许正常删除: exit=%d out=%s", r2.ExitCode, r2.Stdout)
+		}
+	})
+
+	t.Run("exe_dir_and_cwd_protected_under_explorer_cwd", func(t *testing.T) {
+		// 场景 A：模拟拖拽“程序所在文件夹本身”（如日志中拖入 H:\workspace\fast_delete）
+		sb := t.TempDir()
+		exeDir := filepath.Dir(testBin)
+		r := runCapture(t, testBin, sb, "", nil, exeDir)
+		if r.ExitCode != 1 || !exists(testBin) {
+			t.Fatalf("程序自身所在目录必须被硬保护拒绝删除: exit=%d err=%s", r.ExitCode, r.Stderr)
+		}
+		if !strings.Contains(r.Stderr, "程序自身所在目录") {
+			t.Fatalf("拦截原因未明确指出程序自身所在目录:\n%s", r.Stderr)
+		}
+
+		// 场景 B：模拟 Explorer 拖拽把 CWD 设为打开文件夹 parentDir：CWD 本身被拦，里面拖来的子目录放行
+		parentDir := filepath.Join(sb, "opened_folder")
+		child := filepath.Join(parentDir, "target_child")
+		makeTree(t, parentDir, 5)
+		makeTree(t, child, 10)
+		rCwd := runCapture(t, testBin, parentDir, "", nil, parentDir)
+		if rCwd.ExitCode != 1 || !exists(parentDir) {
+			t.Fatalf("进程工作目录本身必须被拦截: exit=%d", rCwd.ExitCode)
+		}
+		rChild := runCapture(t, testBin, parentDir, "", nil, child)
+		if rChild.ExitCode != 0 || exists(child) || !exists(filepath.Join(parentDir, "sub")) {
+			t.Fatalf("父目录（CWD）受保护时不应影响其普通子目录删除: exit=%d out=%s", rChild.ExitCode, rChild.Stdout)
+		}
+
+		// 场景 C：交互（拖拽等价）模式下仅显示原因+对应提示并回车退出，目录完好
+		rI := runCapture(t, testBin, parentDir, "\n", nil, "-i", ".", parentDir)
+		if !exists(parentDir) {
+			t.Fatal("交互模式被拦截的 CWD 目录被误删")
+		}
+		if !strings.Contains(rI.Stdout, "原因：") || !strings.Contains(rI.Stdout, "提示：") || !strings.Contains(rI.Stdout, "按回车键退出") {
+			t.Fatalf("交互模式敏感拦截未按要求显示原因与提示:\n%s", rI.Stdout)
+		}
+	})
+}
+
+func TestE2E_BypassVariantsAndDryClean(t *testing.T) {
+	t.Run("bypass_variants_rejected_noninteractive", func(t *testing.T) {
+		sb := t.TempDir()
+		logp := filepath.Join(sb, "bypass.log")
+		badInputs := []string{`\\?\C:\Windows`, `C:\Windows.`, `C:`, `C:\PROGRA~1`}
+		for _, in := range badInputs {
+			r := runCapture(t, testBin, sb, "", nil, "-l", logp, in)
+			if r.ExitCode != 1 {
+				t.Fatalf("绕过变体 %q 应返回退出码 1，实际 %d", in, r.ExitCode)
+			}
+			if !strings.Contains(r.Stderr, "原因：") || !strings.Contains(r.Stderr, "提示：") {
+				t.Fatalf("变体拦截提示格式不符 (%q):\n%s", in, r.Stderr)
+			}
+		}
+		// 确认 Windows 目录本身仍在（从未进入删除流程）
+		if !exists(`C:\Windows\System32\kernel32.dll`) {
+			t.Fatal("kernel32.dll 不存在（检查环境异常）")
+		}
+	})
+
+	t.Run("clean_trash_with_dry_run_does_not_delete_stale", func(t *testing.T) {
+		sb := t.TempDir()
+		target := filepath.Join(sb, "target_dir")
+		makeTree(t, target, 5)
+		stale := filepath.Join(sb, ".fdel-trash-stale_test-12345-1")
+		makeTree(t, stale, 7)
+		logp := filepath.Join(sb, "dryclean.log")
+
+		r := runCapture(t, testBin, sb, "", nil, "--dry-run", "--clean-trash", "-l", logp, target)
+		if r.ExitCode != 0 {
+			t.Fatalf("dry-run 应返回 0: %d\n%s", r.ExitCode, r.Stdout)
+		}
+		if !exists(target) || !exists(stale) || countFiles(stale) != 7 {
+			t.Fatal("dry-run + --clean-trash 不应删除历史临时目录或目标文件！")
+		}
+		if strings.Contains(readLog(t, logp), "顺手清理同级历史秒释放") {
+			t.Fatal("dry-run 下不应打出已顺手清理日志")
+		}
+	})
+
+	t.Run("detach_rename_failure_json_errors_positive", func(t *testing.T) {
+		sb := t.TempDir()
+		d := filepath.Join(sb, "busy_json_dir")
+		makeTree(t, d, 20)
+		lockedFile := filepath.Join(d, "sub", "deep", "f0.js")
+		p16, _ := syscall.UTF16PtrFromString(lockedFile)
+		h, err := syscall.CreateFile(p16, syscall.GENERIC_READ, syscall.FILE_SHARE_READ, nil, syscall.OPEN_EXISTING, syscall.FILE_ATTRIBUTE_NORMAL, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer syscall.CloseHandle(h)
+
+		r := runCapture(t, testBin, sb, "", nil, "-d", "--json", "-l", filepath.Join(sb, "j.log"), d)
+		if r.ExitCode != 1 {
+			t.Fatalf("改名失败应返回退出码 1，实际 %d", r.ExitCode)
+		}
+		var parsed struct {
+			Errors  int64 `json:"errors"`
+			Results []struct {
+				Target string `json:"target"`
+				Error  string `json:"error"`
+			} `json:"results"`
+		}
+		// stdout 中 JSON 单独成行输出
+		lines := strings.Split(strings.TrimSpace(r.Stdout), "\n")
+		jsonLine := lines[len(lines)-1]
+		if err := json.Unmarshal([]byte(jsonLine), &parsed); err != nil {
+			t.Fatalf("stdout 不是有效 JSON: %v\n%s", err, r.Stdout)
+		}
+		if parsed.Errors < 1 || len(parsed.Results) != 1 || parsed.Results[0].Error == "" {
+			t.Fatalf("JSON errors 或 error 字段未如实反映改名失败: %+v", parsed)
+		}
+		if countFiles(d) != 20 {
+			t.Fatal("改名失败仍不应回退删除文件")
+		}
+	})
 }
 
 func tailString(s string, n int) string {

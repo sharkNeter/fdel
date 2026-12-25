@@ -45,8 +45,10 @@ func printUsage() {
 		fmt.Printf("  %-20s  %s\n", "", desc)
 	}
 
-	opt("-d, --detach", "秒释放模式：先同卷改名移走让原路径立即空出（可马上重新安装依赖），")
-	cont("真实文件由后台隐藏子进程慢慢清理（自动耐心重试被临时占用的文件）。")
+	opt("-d, --detach", "秒释放模式：普通目录同目录改名为 .fdel-trash-<原名>-<pid>-<序号>，")
+	cont("瞬间腾出原路径（可马上重装依赖），真实文件由后台隐藏进程删除。")
+	cont("改名失败说明秒释放未生效：直接报错返回退出码 1，不回退原地删除。")
+	cont("单文件或符号链接/Junction 不改名，直接删除文件/链接本身。")
 	opt("-n, --dry-run", "只统计不删除：查看文件数、目录数、链接数、逻辑大小和纯枚举速度。")
 	opt("-j, --workers N", fmt.Sprintf("并发线程数（默认 %d：逻辑核数的一半，限制在 3~8 之间）。", walker.DefaultWorkers()))
 	opt("--engine MODE", "删除引擎：")
@@ -54,9 +56,9 @@ func printUsage() {
 	cont("win32         传统 DeleteFileW 全路径删除（兼容对比用）")
 	cont("posix         句柄删除并忽略只读属性（适合只读文件）")
 
-	opt("-i, --interactive", "交互确认模式：删除前列出目标详情并二次确认（拖拽图标时自动开启）。")
+	opt("-i, --interactive", "交互确认模式：删除前显示详情并二次确认（拖拽图标自动开启）。")
 	opt("-r, --retries N", "遇到文件占用时的前台重试次数（默认 2，毫秒级退避不卡死）。")
-	opt("--clean-trash", "顺便清理同级目录下以前遗留的 .fdel-trash-* 后台垃圾目录。")
+	opt("--clean-trash", "清理同级遗留的 .fdel-trash-<原名>-<pid>-<序号> 临时目录。")
 	opt("-q, --quiet", "静默模式：屏幕只输出错误（注意：审计日志仍然写文件）。")
 	opt("--json", "输出 JSON 结果到屏幕（含 errors/elapsed_ms，日志仍写文件）。")
 	opt("-l, --log-file PATH", "指定审计日志文件路径（长参数 --log-file 与短参数 -l 等效）。")
@@ -66,11 +68,14 @@ func printUsage() {
 	fmt.Print(`
 
 安全与退出码:
-  - 敏感目录（磁盘根、Windows/System32、用户主目录根、当前工作目录）一律拒绝（退出码 1），
-    并提示用户手动修改目录名后重试；敏感保护没有任何参数可以绕过。
+  - 敏感目录根本身一律拒绝并说明原因与提示（不可绕过；普通子目录如 .git/Temp 不受影响）：
+    磁盘根、Windows/System32/SysWOW64、Program Files、ProgramData、用户根及 C:\Users、
+    桌面/文档/下载/图片等个人目录根本身、AppData 三根、OneDrive 根、
+    当前工作目录本身及上级、程序自身所在目录；已防 8.3 短名/\\?\ 前缀/尾点空格绕过。
   - 符号链接 / Junction 只删除链接本身，绝不删除链接指向的真实目录。
   - 永久删除不进回收站；个别文件被占用未删净时默认仍返回退出码 0，
     脚本如需严格判断请使用 --json 检查输出中的 errors 字段。
+  - 以下失败情况返回退出码 1：敏感目录被安全拦截、-d 模式目录改名失败、路径解析失败等。
   - 安全警示：切勿传入不可信路径或拼接外部参数；不要在不可信进程可并发改写
     目录结构的场景下运行（TOCTOU 固有风险，详见 README 安全声明）。
 
@@ -81,7 +86,7 @@ func printUsage() {
 		fmt.Printf("  %-40s  %s\n", cmd, desc)
 	}
 	ex("fdel node_modules .venv venv", "并行删除多个目录")
-	ex("fdel -d node_modules && npm install", "秒释放原目录后立即安装依赖")
+	ex("fdel -d node_modules && npm install", "目录改名腾出原路径后立即安装依赖")
 	ex("fdel --dry-run node_modules", "只统计大小和文件数，不删除")
 	ex("fdel -i node_modules", "先列出详情并二次确认后再删")
 	ex(`fdel -l "D:\logs\fdel.log" node_modules`, "指定本次日志写入的自定义路径")
@@ -94,7 +99,7 @@ func main() {
 	defer restoreConsole()
 
 	var (
-		detach      = flag.Bool("d", false, "秒释放模式：先改名移走立即返回，后台清理")
+		detach      = flag.Bool("d", false, "秒释放模式：普通目录同目录改名腾出原路径，后台删除真实文件（改名失败报错退出码1，不回退原地删除）")
 		detachLong  = flag.Bool("detach", false, "秒释放模式（同 -d）")
 		dryRun      = flag.Bool("n", false, "只统计不删除")
 		dryRunLong  = flag.Bool("dry-run", false, "只统计不删除（同 -n）")
@@ -193,10 +198,7 @@ func main() {
 		confirmedTargets, choice := ui.RunInteractiveConfirm(args, log)
 		if choice == "" || len(confirmedTargets) == 0 {
 			log.Event("结束", "主程序退出（用户取消删除），未删除任何目标")
-			if !*jsonOut && !q {
-				fmt.Printf("操作日志已写入: %s\n", resolvedLogPath)
-			}
-			pauseIfExplorer(false)
+			// RunInteractiveConfirm 取消时已打印日志路径并完成一次回车退出等待，这里不再重复输出或 pause
 			return
 		}
 		useDetach = (choice == "d")
@@ -209,6 +211,7 @@ func main() {
 	startAll := time.Now()
 	totalStats := &walker.Stats{}
 	hadFatal := false
+	failedTargets := int64(0) // 因安全拦截、路径解析失败、-d 改名失败而未执行的目标数（计入 JSON errors）
 	var bgTrashList []string
 	type targetResult struct {
 		Target    string  `json:"target"`
@@ -219,6 +222,7 @@ func main() {
 		Errors    int64   `json:"errors"`
 		ElapsedMs float64 `json:"elapsed_ms"`
 		Detached  bool    `json:"detached,omitempty"`
+		Error     string  `json:"error,omitempty"`
 	}
 	var results []targetResult
 	showLiveProgress := interactiveMode && !q
@@ -226,10 +230,11 @@ func main() {
 	for i, rawTarget := range args {
 		absPath, err := safety.CheckTargetSafety(rawTarget)
 		if err != nil {
-			log.Event("安全拦截", "安全策略拒绝处理第 %d 个目标 | 原始输入: %s | 原因: %v", i+1, rawTarget, err)
-			fmt.Fprintf(os.Stderr, "[安全拦截] 目标 %s 未被处理，原因：%v\n", rawTarget, err)
-			fmt.Fprintln(os.Stderr, safety.SensitiveRetryAdvice)
+			reason, tip := safety.DescribeError(err)
+			log.Event("安全拦截", "安全策略拒绝处理第 %d 个目标 | 原始输入: %s | 原因: %s", i+1, rawTarget, reason)
+			fmt.Fprintf(os.Stderr, "[安全拦截] 目标 %s\n  原因：%s\n  提示：%s\n", rawTarget, reason, tip)
 			hadFatal = true
+			failedTargets++
 			continue
 		}
 		extPath, err := winapi.ToExtendedPath(absPath)
@@ -237,43 +242,57 @@ func main() {
 			log.Event("错误", "路径解析失败: 原始输入=%s 原因=%v", rawTarget, err)
 			fmt.Fprintf(os.Stderr, "[错误] %s: %v\n", rawTarget, err)
 			hadFatal = true
+			failedTargets++
 			continue
 		}
 
 		if *cleanTrash {
 			cleaned, st := walker.CollectStaleTrash(absPath, baseOpt)
 			for _, cp := range cleaned {
-				log.Event("清理", "顺手清理同级历史秒释放垃圾目录: %s", cp)
+				log.Event("清理", "顺手清理同级历史秒释放临时改名目录: %s", cp)
 			}
 			totalStats.Add(st)
 		}
 
+		// -d 秒释放：仅对普通目录执行同目录原子改名。改名失败即代表秒释放无法生效，
+		// 直接报错并标记退出码 1，绝不回退为原地并行删除（避免违背“先释放路径”的语义）。
 		if useDetach && !baseOpt.DryRun {
 			if attr, gerr := winapi.GetFileAttributes(extPath); gerr == nil && attr&winapi.FileAttributeReparsePoint == 0 && attr&winapi.FileAttributeDirectory != 0 {
+				t0 := time.Now()
 				trashPath := walker.NextTrashPath(absPath, os.Getpid(), i)
 				trashExt, terr := winapi.ToExtendedPath(trashPath)
-				if terr == nil {
-					t0 := time.Now()
-					if merr := winapi.MoveRename(extPath, trashExt); merr == nil {
-						bgTrashList = append(bgTrashList, trashPath)
-						renDur := time.Since(t0)
-						log.Event("秒释放", "目标 [%d/%d] 同卷改名移走成功 | 原路径: %s -> 临时垃圾目录: %s | 改名耗时: %s | 路径已立即可重建，等待后台子进程清理真实文件",
-							i+1, len(args), absPath, trashPath, renDur.String())
-						results = append(results, targetResult{
-							Target: absPath, Detached: true,
-							ElapsedMs: float64(renDur.Nanoseconds()) / 1e6,
-						})
-						if !q && !*jsonOut {
-							fmt.Printf("[秒释放] %s -> 已移出原路径（耗时 %s），后台正在清理...\n", absPath, renDur.Round(time.Microsecond))
-						}
-						continue
-					} else {
-						log.Event("回退", "目标 [%d/%d] 秒释放改名失败 (%v)，转为原地并行删除: %s", i+1, len(args), merr, absPath)
-						if !q {
-							fmt.Printf("[提示] %s 改名移走失败（%v），转为原地并行删除\n", absPath, merr)
-						}
-					}
+				var merr error
+				if terr != nil {
+					merr = terr
+				} else {
+					merr = winapi.MoveRename(extPath, trashExt)
 				}
+				renDur := time.Since(t0)
+				if merr != nil {
+					log.Event("秒释放失败", "目标 [%d/%d] 目录改名失败（秒释放未生效，未执行改名也未删除任何文件，不回退原地删除） | 原路径: %s | 目标临时路径: %s | 失败原因: %v",
+						i+1, len(args), absPath, trashPath, merr)
+					fmt.Fprintf(os.Stderr, "[秒释放失败] 目录改名未成功，秒释放无法生效（未对原目录做任何删除或修改）：%s\n  失败原因：%v\n  处理建议：请关闭正在占用该目录的程序（如终端、IDE、命令行、资源管理器窗口）后重试；若不需要秒释放，可去掉 -d 使用原地并行删除。\n", absPath, merr)
+					results = append(results, targetResult{
+						Target:    absPath,
+						Errors:    1,
+						ElapsedMs: float64(renDur.Nanoseconds()) / 1e6,
+						Error:     merr.Error(),
+					})
+					hadFatal = true
+					failedTargets++
+					continue
+				}
+				bgTrashList = append(bgTrashList, trashPath)
+				log.Event("秒释放", "目标 [%d/%d] 同目录原子改名成功 | 原路径: %s -> 改名后临时目录: %s | 改名耗时: %s | 原路径已立即可重建，等待后台子进程删除真实文件",
+					i+1, len(args), absPath, trashPath, renDur.String())
+				results = append(results, targetResult{
+					Target: absPath, Detached: true,
+					ElapsedMs: float64(renDur.Nanoseconds()) / 1e6,
+				})
+				if !q && !*jsonOut {
+					fmt.Printf("[秒释放] 完成：%s\n         -> %s（耗时 %s），后台正在删除真实文件...\n", absPath, trashPath, renDur.Round(time.Microsecond))
+				}
+				continue
 			}
 		}
 
@@ -330,8 +349,8 @@ func main() {
 	bgLogDisplay := resolvedLogPath
 	if len(bgTrashList) > 0 {
 		if err := spawnBackgroundCleaner(bgTrashList, log.Path()); err != nil {
-			log.Event("错误", "启动后台清理子进程失败 (%v)，改为当前进程直接清理 %d 个移出目录", err, len(bgTrashList))
-			fmt.Fprintf(os.Stderr, "[警告] 启动后台清理进程失败（%v），将在前台直接删除遗留垃圾目录\n", err)
+			log.Event("错误", "启动后台清理子进程失败 (%v)，改为当前进程直接删除 %d 个已改名临时目录", err, len(bgTrashList))
+			fmt.Fprintf(os.Stderr, "[警告] 启动后台清理子进程失败（%v）。原路径已通过改名腾出，将在当前进程直接删除这些临时目录\n", err)
 			for _, tp := range bgTrashList {
 				if ext, err := winapi.ToExtendedPath(tp); err == nil {
 					_, st := walker.DeleteSingleRoot(ext, baseOpt)
@@ -340,7 +359,7 @@ func main() {
 				}
 			}
 		} else {
-			log.Event("后台清理", "已启动无窗口后台清理子进程处理 %d 个移出目录（写入同一日志文件，标记 [后台清理]）", len(bgTrashList))
+			log.Event("后台清理", "已启动无窗口后台清理子进程删除 %d 个已改名临时目录（写入同一日志文件，标记 [后台清理]）", len(bgTrashList))
 			if !q && !*jsonOut {
 				fmt.Printf("提示：后台清理完成后可查看同一日志确认结果：%s\n", bgLogDisplay)
 			}
@@ -353,7 +372,7 @@ func main() {
 			"dirs":       totalStats.Dirs,
 			"links":      totalStats.Links,
 			"bytes":      totalStats.Bytes,
-			"errors":     totalStats.ErrCount,
+			"errors":     totalStats.ErrCount + totalStats.DirNotEmpty + failedTargets,
 			"dir_left":   totalStats.DirNotEmpty,
 			"bg_pending": len(bgTrashList),
 			"elapsed_ms": float64(time.Since(startAll).Nanoseconds()) / 1e6,
@@ -384,10 +403,12 @@ func main() {
 		fmt.Printf("  本次共删除: %d 个文件, %d 个目录, %d 个链接\n", totalStats.Files, totalStats.Dirs, totalStats.Links)
 		fmt.Printf("  释放逻辑大小: %s\n", ui.FormatBytes(totalStats.Bytes))
 		fmt.Printf("  前台总用时: %s\n", ui.FormatDurationCN(time.Since(startAll)))
-		if totalStats.ErrCount == 0 && len(bgTrashList) == 0 {
-			fmt.Println("  状态: 所有目标均已彻底删除干净！")
+		if hadFatal {
+			fmt.Println("  状态: 部分目标未处理（如安全拦截或 -d 改名失败），失败目标未执行删除，具体原因见上方报错与日志。")
 		} else if len(bgTrashList) > 0 {
-			fmt.Println("  状态: 原路径已立即释放可重新安装依赖，后台正在继续清理剩余真实文件。")
+			fmt.Println("  状态: 原路径已改名腾出、可立即重新安装依赖，后台正在继续删除真实文件。")
+		} else if totalStats.ErrCount == 0 {
+			fmt.Println("  状态: 所有目标均已彻底删除干净！")
 		} else {
 			fmt.Printf("  状态: 大部分已删除，但有 %d 个文件被占用或权限不足未删掉。\n", totalStats.ErrCount)
 			fmt.Println("  建议: 关闭正在使用这些文件的程序（如编辑器、终端、运行中的服务）后，")
@@ -484,7 +505,7 @@ func spawnBackgroundCleaner(trashPaths []string, logPath string) error {
 // runBackgroundTrash 后台清理子进程入口。
 // 双重防线（对应不可信参数注入威胁模型）：
 //  1) 必须携带父进程通过环境变量传入的有效令牌（外部仅能注入命令行参数时无法提供该环境令牌）；
-//  2) 每个待清理目录都必须通过安全黑名单检查且目录名严格为 .fdel-trash-<数字>-<数字>，
+//  2) 每个待清理目录都必须通过安全黑名单检查且目录名严格为 .fdel-trash-<原目录名>-<数字>-<数字>，
 //     任何外部伪造的普通目录路径都直接整体拒绝执行（不删除任何文件），并返回非零退出码。
 func runBackgroundTrash(trashPaths []string, opt walker.Options, log *logger.Logger) int {
 	opt.OnProgress = nil
@@ -551,5 +572,9 @@ func runBackgroundTrash(trashPaths []string, opt walker.Options, log *logger.Log
 	rate := float64(total.Files+total.Links) / maxFloat(el.Seconds(), 1e-6)
 	log.Event("后台汇总", "后台清理全部完成 | 累计删除: %d 文件, %d 目录, %d 链接 | 未删残留项: %d | 后台总耗时: %s（%.0f 文件/秒）",
 		total.Files, total.Dirs, total.Links, total.ErrCount, el.Round(time.Millisecond).String(), rate)
+	if total.ErrCount > 0 || total.DirNotEmpty > 0 {
+		log.Event("后台残留", "后台清理结束仍有未删净项（未删文件/链接 %d，非空目录 %d），残留保留在原 .fdel-trash 目录下，将在下次 -d 或 --clean-trash 时归并清理", total.ErrCount, total.DirNotEmpty)
+		return 4
+	}
 	return 0
 }
