@@ -4,6 +4,7 @@ package safety
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -243,5 +244,138 @@ func TestSafetyAncestorAndExeDirProtection(t *testing.T) {
 	}
 	if _, err := CheckTargetSafety(siblingLikePrefix); err != nil {
 		t.Fatalf("名字前缀相近的兄弟目录（b_plus_sibling）不应被前缀误拦: %v", err)
+	}
+}
+
+func makeJunctionSafety(t *testing.T, link, target string) error {
+	t.Helper()
+	out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
+	if err != nil {
+		return err
+	}
+	_ = out
+	return nil
+}
+
+func TestSafetyBlocksAliasPathBypass(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	child := filepath.Join(real, "child")
+	sibling := filepath.Join(real, "sibling")
+	for _, d := range []string{child, sibling} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alias := filepath.Join(base, "alias")
+	if err := makeJunctionSafety(t, alias, base); err != nil {
+		t.Fatalf("创建目录联接失败: %v", err)
+	}
+
+	oldWd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(child); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(oldWd) }()
+
+	// 通过联接别名到达 CWD 本身 / CWD 上级目录，必须拦下
+	for _, target := range []string{
+		filepath.Join(alias, "real", "child"), // 实际就是 CWD 本身
+		filepath.Join(alias, "real"),          // 实际是 CWD 的上级目录
+	} {
+		if got, err := CheckTargetSafety(target); err == nil {
+			t.Fatalf("目录联接别名绕过了 CWD 保护: input=%s got=%q", target, got)
+		} else {
+			r, _ := DescribeError(err)
+			if !strings.Contains(r, "当前工作目录") {
+				t.Fatalf("CWD 别名拦截原因不符: %s", r)
+			}
+		}
+	}
+	// 未受保护的普通兄弟目录通过别名仍应允许
+	if _, err := CheckTargetSafety(filepath.Join(alias, "real", "sibling")); err != nil {
+		t.Fatalf("普通兄弟目录不应被误拦: %v", err)
+	}
+
+	// 静态保护根（用户主目录）经别名同样拦截
+	home, err := os.UserHomeDir()
+	if err == nil && home != "" {
+		homeAlias := filepath.Join(base, "users_alias")
+		if mkErr := makeJunctionSafety(t, homeAlias, filepath.Dir(home)); mkErr != nil {
+			t.Logf("当前环境无法创建指向用户目录上级的联接，跳过该子项: %v", mkErr)
+		} else {
+			blocked := filepath.Join(homeAlias, filepath.Base(home))
+			if got, err := CheckTargetSafety(blocked); err == nil {
+				t.Fatalf("目录联接别名绕过了用户主目录保护: input=%s got=%q", blocked, got)
+			}
+			// 仅删除联接链接自身不涉及目标内容，应允许
+			if _, err := CheckTargetSafety(homeAlias); err != nil {
+				t.Fatalf("仅删除联接自身不应被拦截: %v", err)
+			}
+		}
+	}
+}
+
+func TestSafetyRejectsDeviceNamespace(t *testing.T) {
+	inputs := []string{
+		`\\.\C:\Windows`,
+		`//./C:/Windows`,
+		`\\?\GLOBALROOT\Device\HarddiskVolume3\Windows`,
+		`\\?\GLOBALROOT`,
+	}
+	for _, in := range inputs {
+		if got, err := CheckTargetSafety(in); err == nil {
+			t.Fatalf("设备命名空间路径应被拒绝: input=%q got=%q", in, got)
+		} else {
+			r, _ := DescribeError(err)
+			if !strings.Contains(r, "设备命名空间") {
+				t.Fatalf("设备命名空间拦截原因不符 (%q): %s", in, r)
+			}
+		}
+	}
+}
+
+func TestSafetyBlocksSubstAlias(t *testing.T) {
+	base := t.TempDir()
+	child := filepath.Join(base, "real", "child")
+	if err := os.MkdirAll(child, 0755); err != nil {
+		t.Fatal(err)
+	}
+	drive := ""
+	for c := 'Z'; c >= 'R'; c-- {
+		cand := string(c) + ":\\"
+		if _, err := os.Stat(cand); err != nil {
+			drive = string(c)
+			break
+		}
+	}
+	if drive == "" {
+		t.Skip("无空闲盘符，跳过 subst 别名测试")
+	}
+	if out, err := exec.Command("cmd", "/c", "subst", drive+":", base).CombinedOutput(); err != nil {
+		t.Skipf("当前环境无法创建 subst 虚拟盘: %v %s", err, string(out))
+	}
+	defer exec.Command("cmd", "/c", "subst", drive+":", "/D").Run()
+
+	oldWd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(child); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(oldWd) }()
+
+	target := drive + `:\real\child`
+	if got, err := CheckTargetSafety(target); err == nil {
+		t.Fatalf("subst 虚拟盘别名绕过了 CWD 保护: input=%s got=%q", target, got)
+	} else {
+		r, _ := DescribeError(err)
+		if !strings.Contains(r, "当前工作目录") {
+			t.Fatalf("subst 别名拦截原因不符: %s", r)
+		}
 	}
 }

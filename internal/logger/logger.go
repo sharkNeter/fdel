@@ -81,11 +81,33 @@ func (l *Logger) Path() string {
 func (l *Logger) rotateIfNeeded() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if st, err := os.Stat(l.path); err == nil && st.Size() > logMaxBytesBeforeRotate {
-		oldPath := l.path + ".old"
-		_ = os.Remove(oldPath)
-		_ = os.Rename(l.path, oldPath)
+	st, err := os.Stat(l.path)
+	if err != nil || st.Size() <= logMaxBytesBeforeRotate {
+		return
 	}
+	// 只轮转确实像本工具日志的文件，避免把 -l 指向的任意大文件改名为 .old 并删除既有 .old（数据破坏副作用）
+	if !looksLikeFdelLog(l.path) {
+		return
+	}
+	oldPath := l.path + ".old"
+	_ = os.Remove(oldPath)
+	_ = os.Rename(l.path, oldPath)
+}
+
+// looksLikeFdelLog 通过文件头判断是否为本工具写入的审计日志（可选 UTF-8 BOM + "[YYYY-MM-DD HH:MM:SS..."）。
+func looksLikeFdelLog(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, 32)
+	n, _ := f.Read(buf)
+	b := buf[:n]
+	if len(b) >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
+		b = b[3:]
+	}
+	return len(b) >= 12 && b[0] == '[' && b[5] == '-' && b[8] == '-' && b[11] == ' '
 }
 
 // Event 立即把一条审计记录追加写盘（多行文本每行加时间戳/角色/PID 前缀）。

@@ -223,7 +223,7 @@ func (o *Options) removeDirRetry(t *dirTask, s *Stats, sb *winapi.ScratchBuf) {
 			atomic.AddInt64(&s.Dirs, 1)
 			return
 		}
-		if i >= o.Retries {
+		if i >= o.Retries || !isTransient(err) {
 			if err == syscall.ERROR_DIR_NOT_EMPTY {
 				atomic.AddInt64(&s.DirNotEmpty, 1)
 			} else {
@@ -237,18 +237,14 @@ func (o *Options) removeDirRetry(t *dirTask, s *Stats, sb *winapi.ScratchBuf) {
 
 func (o *Options) removeRelDirRetry(parentH syscall.Handle, name, path string, s *Stats, sb *winapi.ScratchBuf) {
 	for i := 0; ; i++ {
-		// 相对仍打开的祖父【列表权限】句柄删除空目录自身：不受祖先路径改名/链接替换影响，且句柄内检查不跟随链接
+		// 相对仍打开的祖父【列表权限】句柄删除空目录自身：不受祖先路径改名/链接替换影响，且句柄内检查不跟随链接。
+		// 失败时只按句柄重试并如实记录，不回退全路径 RemoveDirectory（避免句柄锚定保证被路径重新解析破坏）。
 		err := winapi.RemoveLeafRelative(parentH, name, winapi.FileAttributeDirectory, sb)
 		if err == nil || winapi.IsNotFoundErr(err) {
 			atomic.AddInt64(&s.Dirs, 1)
 			return
 		}
 		if i >= o.Retries || !isTransient(err) {
-			// 最后回退一次传统按路径 RemoveDirectory（对链接也只删链接本身），仍失败才如实记录
-			if ferr := winapi.RemoveDir(path, "win32", sb); ferr == nil || winapi.IsNotFoundErr(ferr) {
-				atomic.AddInt64(&s.Dirs, 1)
-				return
-			}
 			if err == syscall.ERROR_DIR_NOT_EMPTY {
 				atomic.AddInt64(&s.DirNotEmpty, 1)
 			} else {
@@ -275,7 +271,7 @@ func (o *Options) finishDir(t *dirTask, s *Stats, sb *winapi.ScratchBuf) {
 				// 相对仍打开的父列表句柄删除 d（父句柄无 DELETE 权限，不会阻塞子目录删除）
 				o.removeRelDirRetry(d.parent.hDir, d.name, d.path, s, sb)
 			} else {
-				// 根目录或回退分支：此时目录内容已全部清空，按路径删除空目录（遇链接也只删链接不跟随）
+				// 根目录：此时目录内容已全部清空，按路径删除空目录（遇链接也只删链接不跟随）
 				o.removeDirRetry(d, s, sb)
 			}
 		}
@@ -294,21 +290,8 @@ func (o *Options) removeLeafRelRetry(hDir syscall.Handle, parentPath, name strin
 			return
 		}
 		if i >= o.Retries || !isTransient(err) {
-			childPath := parentPath + `\` + name
-			// 按路径兜底删除前重读实时属性，若已被替换为链接则按链接处理（RemoveLeaf 对链接只删链接本身不跟随）
-			curAttr := attr
-			if realAttr, aerr := winapi.GetFileAttributes(childPath); aerr == nil {
-				curAttr = realAttr
-			}
-			if ferr := winapi.RemoveLeaf(childPath, curAttr, "win32", sb); ferr == nil || winapi.IsNotFoundErr(ferr) {
-				if curAttr&winapi.FileAttributeReparsePoint != 0 {
-					atomic.AddInt64(&s.Links, 1)
-				} else {
-					atomic.AddInt64(&s.Files, 1)
-				}
-				return
-			}
-			s.recordErr(childPath, err)
+			// 只按句柄相对路径重试与记录，不回退全路径删除（避免祖先被替换/改名时误删别名目的地中的同名项）
+			s.recordErr(parentPath+`\`+name, err)
 			return
 		}
 		o.retryDelay(i)

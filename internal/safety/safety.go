@@ -14,6 +14,15 @@ import (
 	"sync"
 	"syscall"
 	"unsafe"
+
+	"fdel/internal/winapi"
+)
+
+var (
+	kernel32                       = syscall.NewLazyDLL("kernel32.dll")
+	procGetLongPathNameW           = kernel32.NewProc("GetLongPathNameW")
+	procGetFinalPathNameByHandleW  = kernel32.NewProc("GetFinalPathNameByHandleW")
+	procQueryFullProcessImageNameW = kernel32.NewProc("QueryFullProcessImageNameW")
 )
 
 // SensitiveError 表示敏感目录拦截错误，携带简短原因（Reason）与针对该原因的提示（Tip）。
@@ -86,7 +95,7 @@ func expandLongPath(p string) string {
 		return p
 	}
 	buf := make([]uint16, 32768)
-	r, _, _ := syscall.NewLazyDLL("kernel32.dll").NewProc("GetLongPathNameW").Call(
+	r, _, _ := procGetLongPathNameW.Call(
 		uintptr(unsafe.Pointer(p16)),
 		uintptr(unsafe.Pointer(&buf[0])),
 		uintptr(len(buf)),
@@ -100,6 +109,150 @@ func expandLongPath(p string) string {
 // canonicalForCompare 对路径做统一规范化并展开 8.3 长名，保证比对路径与实际删除路径一致。
 func canonicalForCompare(p string) string {
 	return expandLongPath(canonicalPath(stripKnownPrefixes(strings.TrimSpace(p))))
+}
+
+// hasDeviceNamespacePrefix 识别 Win32 设备命名空间路径（\\.\ 与 \\?\GLOBALROOT），
+// 这类路径可绕过普通驱动器路径规范化，安全校验阶段显式拒绝。
+func hasDeviceNamespacePrefix(p string) bool {
+	norm := strings.ToUpper(strings.ReplaceAll(p, "/", `\`))
+	return strings.HasPrefix(norm, `\\.\`) ||
+		strings.HasPrefix(norm, `\\?\GLOBALROOT\`) ||
+		norm == `\\?\GLOBALROOT`
+}
+
+const (
+	safetyFileReadAttributes = 0x0080 // FILE_READ_ATTRIBUTES
+	safetyFileShareAll       = 0x00000007
+	safetyOpenExisting       = 3
+	safetyFileFlagBackup     = 0x02000000 // FILE_FLAG_BACKUP_SEMANTICS
+)
+
+// finalPathByHandle 返回已打开句柄对应的真实最终路径（由内核解析全部祖先重解析点/驱动器映射）。
+func finalPathByHandle(h syscall.Handle) string {
+	buf := make([]uint16, 512)
+	for {
+		r, _, _ := procGetFinalPathNameByHandleW.Call(
+			uintptr(h),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(len(buf)),
+			0, // VOLUME_NAME_DOS + FILE_NAME_NORMALIZED
+		)
+		if r == 0 {
+			return ""
+		}
+		if int(r) < len(buf) {
+			p := syscall.UTF16ToString(buf[:int(r)])
+			return canonicalPath(stripKnownPrefixes(p))
+		}
+		buf = make([]uint16, int(r)+1)
+	}
+}
+
+// openResolvedHandle 以只读属性权限打开已存在的路径（目录自动带 BACKUP_SEMANTICS），
+// 不传 OPEN_REPARSE_POINT，因此内核会解析祖先和最终项上的联接/符号链接。
+func openResolvedHandle(p string) (syscall.Handle, error) {
+	ext, err := winapi.ToExtendedPath(p)
+	if err != nil {
+		return syscall.InvalidHandle, err
+	}
+	p16, err := syscall.UTF16PtrFromString(ext)
+	if err != nil {
+		return syscall.InvalidHandle, err
+	}
+	return syscall.CreateFile(p16, safetyFileReadAttributes, safetyFileShareAll, nil, safetyOpenExisting, safetyFileFlagBackup, 0)
+}
+
+// resolveDirReal 解析目录的真实路径；目录尚不存在时向上取最近存在的祖先解析后再拼回剩余段。
+func resolveDirReal(dir string) (string, bool) {
+	var suffix []string
+	cur := dir
+	for {
+		if h, err := openResolvedHandle(cur); err == nil {
+			real := finalPathByHandle(h)
+			syscall.CloseHandle(h)
+			if real != "" {
+				for i := len(suffix) - 1; i >= 0; i-- {
+					real = filepath.Join(real, suffix[i])
+				}
+				return canonicalPath(real), true
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+// resolveRealPath 解析路径中所有祖先目录的真实落点，但【不跟随最后一项自身的重解析点】：
+// 返回“真实父目录 + 原最后一段名称”。这样删除链接本身不会被误判为删除其保护目标，
+// 而通过目录联接/subst 等别名到达受保护目录本身的情形仍会被准确识别。
+func resolveRealPath(p string) string {
+	p = canonicalPath(stripKnownPrefixes(p))
+	if p == "" {
+		return ""
+	}
+	dir, base := filepath.Dir(p), filepath.Base(p)
+	if dir == p || base == "" || base == "." || base == `\` {
+		return p
+	}
+	if real, ok := resolveDirReal(dir); ok {
+		return canonicalPath(filepath.Join(real, base))
+	}
+	return p
+}
+
+// resolveExistingRealDir 解析一个存在的目录的真实完整路径（会跟随最终项重解析点）。
+func resolveExistingRealDir(p string) string {
+	p = canonicalPath(stripKnownPrefixes(p))
+	if p == "" {
+		return ""
+	}
+	if h, err := openResolvedHandle(p); err == nil {
+		real := finalPathByHandle(h)
+		syscall.CloseHandle(h)
+		if real != "" {
+			return canonicalPath(real)
+		}
+	}
+	return resolveRealPath(p)
+}
+
+// IsParentSameExecutable 校验当前进程的父进程是否为同一个 fdel 可执行文件（防止外部直接调用内部后台模式）。
+func IsParentSameExecutable() bool {
+	self, err := os.Executable()
+	if err != nil || self == "" {
+		return false
+	}
+	ppid := os.Getppid()
+	if ppid <= 0 {
+		return false
+	}
+	const processQueryLimitedInformation = 0x1000
+	h, err := syscall.OpenProcess(processQueryLimitedInformation, false, uint32(ppid))
+	if err != nil {
+		return false
+	}
+	defer syscall.CloseHandle(h)
+	buf := make([]uint16, 32768)
+	n := uint32(len(buf))
+	r, _, _ := procQueryFullProcessImageNameW.Call(
+		uintptr(h),
+		0,
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&n)),
+	)
+	if r == 0 || n == 0 {
+		return false
+	}
+	parent := syscall.UTF16ToString(buf[:n])
+	norm := func(p string) string {
+		c := canonicalForCompare(p)
+		return strings.ToLower(resolveRealPath(canonicalPath(c)))
+	}
+	return norm(parent) == norm(self)
 }
 
 // buildStaticRules 构造静态黑名单根目录表（系统目录、用户根、已知个人文件夹、AppData 根、OneDrive 根）。
@@ -250,6 +403,9 @@ func CheckTargetSafety(input string) (string, error) {
 	if trimmed == "" {
 		return "", sensErr("空路径", "请拖入或输入有效的文件、文件夹路径。")
 	}
+	if hasDeviceNamespacePrefix(trimmed) {
+		return "", sensErr("设备命名空间路径", "不支持 \\\\.\\ 或 \\\\?\\GLOBALROOT 设备命名空间路径，请改用普通驱动器路径（如 D:\\work\\node_modules）。")
+	}
 	// 剥离 \\?\ / \\?\UNC\ 前缀后再规范化，防止前缀绕过
 	trimmed = stripKnownPrefixes(trimmed)
 
@@ -269,25 +425,42 @@ func CheckTargetSafety(input string) (string, error) {
 		return "", err
 	}
 	// cleanOrig 用于返回与显示（去前缀与尾点空格、保留用户原路径书写形式）；cleanLong 用于黑名单精确比对（展开 8.3 短名）。
-	// 两者在 NT 中指向同一物理目录，因此“检查的目标”与“实际删除的目标”严格一致。
+	// resolvedReal 解析目录联接/subst 等祖先别名后的真实落点（不跟随最后一项自身的链接），用于拦截别名绕过。
+	// 三者共同覆盖同一目标的等价路径形态；实际删除仍严格使用 cleanOrig，保证“检什么删什么”。
 	cleanOrig := canonicalPath(abs)
 	cleanLong := expandLongPath(cleanOrig)
+	resolvedReal := resolveRealPath(cleanOrig)
+	resolvedLong := expandLongPath(resolvedReal)
 
-	// 1) 盘符根目录（C:\）或 UNC 共享根（\\server\share）
-	for _, p := range []string{cleanOrig, cleanLong} {
+	// 1) 盘符根目录（C:\）或 UNC 共享根（\\server\share）——含别名解析后的真实路径
+	for _, p := range []string{cleanOrig, cleanLong, resolvedReal, resolvedLong} {
+		if p == "" {
+			continue
+		}
 		vol := filepath.VolumeName(p)
-		if strings.TrimRight(p, `\`) == strings.TrimRight(vol, `\`) {
+		if vol != "" && strings.TrimRight(p, `\`) == strings.TrimRight(vol, `\`) {
 			return "", sensErr("磁盘分区根目录或共享根目录", "删除整个分区根目录会破坏所有数据，请只选择其中具体的子文件夹。")
 		}
 	}
 
-	// 2) 静态黑名单根（系统核心目录、用户根、已知个人文件夹、AppData 根、OneDrive 根）——比对时统一用展开长名
+	// 2) 静态黑名单根（系统核心目录、用户根、已知个人文件夹、AppData 根、OneDrive 根）——比对时统一用展开长名与真实别名路径
 	staticRulesOnce.Do(func() {
 		staticRules = buildStaticRules()
 	})
-	candCompare := []string{cleanLong}
-	if !strings.EqualFold(cleanOrig, cleanLong) {
-		candCompare = append(candCompare, cleanOrig)
+	candCompare := make([]string, 0, 4)
+	addCand := func(c string) {
+		if c == "" {
+			return
+		}
+		for _, e := range candCompare {
+			if strings.EqualFold(e, c) {
+				return
+			}
+		}
+		candCompare = append(candCompare, c)
+	}
+	for _, c := range []string{cleanLong, cleanOrig, resolvedReal, resolvedLong} {
+		addCand(c)
 	}
 	for _, cand := range candCompare {
 		for _, r := range staticRules {
@@ -297,12 +470,14 @@ func CheckTargetSafety(input string) (string, error) {
 		}
 	}
 
-	// 3) 当前工作目录本身 + 它的所有上级（祖先）目录（两种形态都比对）
+	// 3) 当前工作目录本身 + 它的所有上级（祖先）目录（含别名解析后的真实路径）
 	if wd, err := os.Getwd(); err == nil && wd != "" {
-		cleanWdLong := canonicalForCompare(wd)
-		cleanWdOrig := canonicalPath(wd)
+		wdRefs := []string{canonicalForCompare(wd), canonicalPath(wd), resolveExistingRealDir(wd)}
 		for _, cand := range candCompare {
-			for _, ref := range []string{cleanWdLong, cleanWdOrig} {
+			for _, ref := range wdRefs {
+				if ref == "" {
+					continue
+				}
 				if strings.EqualFold(cand, ref) {
 					return "", sensErr("当前工作目录本身", "该目录正在被程序/终端作为工作目录使用，请改选其下的具体子目录。")
 				}
@@ -313,9 +488,14 @@ func CheckTargetSafety(input string) (string, error) {
 		}
 	}
 
-	// 4) 程序自身（fdel.exe）所在目录本身
+	// 4) 程序自身（fdel.exe）所在目录本身（含别名解析后的真实路径）
 	if exePath, err := os.Executable(); err == nil && exePath != "" {
-		for _, ref := range []string{canonicalForCompare(filepath.Dir(exePath)), canonicalPath(filepath.Dir(exePath))} {
+		exeDir := filepath.Dir(exePath)
+		exeRefs := []string{canonicalForCompare(exeDir), canonicalPath(exeDir), resolveExistingRealDir(exeDir)}
+		for _, ref := range exeRefs {
+			if ref == "" {
+				continue
+			}
 			for _, cand := range candCompare {
 				if strings.EqualFold(cand, ref) {
 					return "", sensErr("程序自身所在目录", "删除它会连同 fdel.exe 本身一起删除；如需清理其中某个目录，请只拖入那个子目录。")

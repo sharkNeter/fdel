@@ -310,6 +310,9 @@ func RemoveDir(pExt string, engine string, sb *ScratchBuf) error {
 	if err == ErrAccessDenied {
 		if herr := removeByHandleDisposition(pExt, true, sb); herr == nil || IsNotFoundErr(herr) {
 			return nil
+		} else {
+			// 返回句柄兜底的真实错误，避免把 ERROR_DIR_NOT_EMPTY 等关键归因覆盖成原始 ACCESS_DENIED
+			return herr
 		}
 	}
 	return err

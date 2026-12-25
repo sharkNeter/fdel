@@ -7,11 +7,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"fdel/internal/logger"
 	"fdel/internal/safety"
 	"fdel/internal/walker"
+	"fdel/internal/winapi"
 )
 
 func TestInternalTrashRejectsMissingToken(t *testing.T) {
@@ -102,5 +104,138 @@ func TestNextTrashPathMatchesStrictNameRule(t *testing.T) {
 	p3 := walker.NextTrashPath(filepath.Join(base, `my:bad*name-proj.`), 999, 3)
 	if !safety.IsOurTrashName(filepath.Base(p3)) || !strings.Contains(filepath.Base(p3), "my_bad_name-proj") {
 		t.Fatalf("含特殊字符原名清洗后不符合规则: %s", filepath.Base(p3))
+	}
+}
+
+func TestTryDetachTargetAttributeErrorFailsInsteadOfDelete(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "busy_dir")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "keep.txt"), []byte("keep"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	ext, err := winapi.ToExtendedPath(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origAttr := getFileAttributesFn
+	getFileAttributesFn = func(string) (uint32, error) { return 0, syscall.Errno(5) }
+	defer func() { getFileAttributesFn = origAttr }()
+
+	att := tryDetachTarget(dir, ext, 0)
+	if !att.attempted || att.renamed || att.err == nil {
+		t.Fatalf("属性读取失败应判定为秒释放失败而非回退删除: %+v", att)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "keep.txt")); err != nil {
+		t.Fatalf("属性读取失败时不得删除/修改目标内容: %v", err)
+	}
+}
+
+func TestTryDetachTargetKindsAndRename(t *testing.T) {
+	base := t.TempDir()
+
+	// 单文件不走改名
+	file := filepath.Join(base, "a.txt")
+	if err := os.WriteFile(file, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	extFile, _ := winapi.ToExtendedPath(file)
+	if att := tryDetachTarget(file, extFile, 0); att.attempted {
+		t.Fatalf("单文件不应走秒释放改名: %+v", att)
+	}
+
+	// 不存在的目标不报秒释放失败（按缺失跳过）
+	missing := filepath.Join(base, "not_exist")
+	extMissing, _ := winapi.ToExtendedPath(missing)
+	if att := tryDetachTarget(missing, extMissing, 1); att.attempted {
+		t.Fatalf("不存在目标不应判定为秒释放失败: %+v", att)
+	}
+
+	// 普通目录改名成功
+	dir := filepath.Join(base, "node_modules")
+	if err := os.MkdirAll(filepath.Join(dir, "pkg"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	extDir, _ := winapi.ToExtendedPath(dir)
+	att := tryDetachTarget(dir, extDir, 2)
+	if !att.attempted || !att.renamed || att.err != nil {
+		t.Fatalf("普通目录应改名成功: %+v", att)
+	}
+	if !safety.IsOurTrashName(filepath.Base(att.trashPath)) {
+		t.Fatalf("生成临时目录名不符合规则: %s", att.trashPath)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("原路径应已释放: %v", err)
+	}
+	if _, err := os.Stat(att.trashPath); err != nil {
+		t.Fatalf("改名后的临时目录不存在: %v", err)
+	}
+
+	// 改名失败必须返回 attempted+err，且原目录保持不动
+	dir2 := filepath.Join(base, "busy_rename")
+	if err := os.MkdirAll(dir2, 0755); err != nil {
+		t.Fatal(err)
+	}
+	extDir2, _ := winapi.ToExtendedPath(dir2)
+	origMove := moveRenameFn
+	moveRenameFn = func(string, string) error { return syscall.Errno(32) }
+	defer func() { moveRenameFn = origMove }()
+	att2 := tryDetachTarget(dir2, extDir2, 3)
+	if !att2.attempted || att2.renamed || att2.err == nil {
+		t.Fatalf("改名失败应返回 attempted+err: %+v", att2)
+	}
+	if _, err := os.Stat(filepath.Join(dir2)); err != nil {
+		t.Fatalf("改名失败后原目录不应被删除: %v", err)
+	}
+}
+
+func TestFinishBackgroundTrashFallbackClearsPending(t *testing.T) {
+	base := t.TempDir()
+	trash := filepath.Join(base, ".fdel-trash-foo-12345-1")
+	if err := os.MkdirAll(trash, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(trash, "x.txt"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	log := logger.New(filepath.Join(base, "audit.log"), "测试")
+	orig := spawnBackgroundCleanerFn
+	spawnBackgroundCleanerFn = func([]string, string) error { return syscall.Errno(5) }
+	defer func() { spawnBackgroundCleanerFn = orig }()
+
+	total := &walker.Stats{}
+	got := finishBackgroundTrash([]string{trash}, walker.Options{Workers: 2, Engine: "ntrel", Retries: 1}, log, total)
+	if len(got) != 0 {
+		t.Fatalf("同步兜底完成后待后台列表应清空，实际 %v", got)
+	}
+	if _, err := os.Stat(trash); !os.IsNotExist(err) {
+		t.Fatalf("兜底未同步清理临时目录: %v", err)
+	}
+	if total.Files < 1 {
+		t.Fatalf("兜底清理统计未累加: files=%d", total.Files)
+	}
+}
+
+func TestFinishBackgroundTrashSuccessKeepsPending(t *testing.T) {
+	base := t.TempDir()
+	trash := filepath.Join(base, ".fdel-trash-bar-12345-1")
+	if err := os.MkdirAll(trash, 0755); err != nil {
+		t.Fatal(err)
+	}
+	log := logger.New(filepath.Join(base, "audit.log"), "测试")
+	orig := spawnBackgroundCleanerFn
+	spawnBackgroundCleanerFn = func([]string, string) error { return nil }
+	defer func() { spawnBackgroundCleanerFn = orig }()
+
+	total := &walker.Stats{}
+	got := finishBackgroundTrash([]string{trash}, walker.Options{Workers: 2, Engine: "ntrel", Retries: 1}, log, total)
+	if len(got) != 1 || got[0] != trash {
+		t.Fatalf("成功移交后台后应保留待后台列表: %v", got)
+	}
+	if _, err := os.Stat(trash); err != nil {
+		t.Fatalf("成功移交后台时主进程不应同步删除目录: %v", err)
 	}
 }

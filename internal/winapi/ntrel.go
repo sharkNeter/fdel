@@ -207,7 +207,9 @@ func ntOpenRelative(hDir syscall.Handle, us *ntUnicodeString, desired uint32, op
 	return h, nil
 }
 
-// RemoveLeafRelative 在父目录句柄 hDir 下删除名为 name 的叶子项（优先 2 次系统调用关闭即删，失败回退忽略只读句柄删除）。
+// RemoveLeafRelative 在父目录句柄 hDir 下删除名为 name 的叶子项（文件/链接优先 2 次系统调用关闭即删）。
+// 目录不采用 FILE_DELETE_ON_CLOSE 快路径：打开/关闭句柄阶段无法拿到“目录非空”错误，会静默误报删除成功；
+// 统一通过 FileDispositionInfoEx 同步取回 STATUS_DIRECTORY_NOT_EMPTY 等真实结果。
 func RemoveLeafRelative(hDir syscall.Handle, name string, attr uint32, sb *ScratchBuf) error {
 	p16, byteLen := sb.u16Of(name)
 	us := ntUnicodeString{Length: byteLen, MaximumLength: byteLen, Buffer: p16}
@@ -221,13 +223,15 @@ func RemoveLeafRelative(hDir syscall.Handle, name string, attr uint32, sb *Scrat
 		opts |= ntOptNonDirectoryFile
 	}
 
-	h, err := ntOpenRelative(hDir, &us, desired, opts|ntOptDeleteOnClose)
-	if err == nil {
-		syscall.CloseHandle(h)
-		return nil
-	}
-	if IsNotFoundErr(err) {
-		return nil
+	if !isDir {
+		h, err := ntOpenRelative(hDir, &us, desired, opts|ntOptDeleteOnClose)
+		if err == nil {
+			syscall.CloseHandle(h)
+			return nil
+		}
+		if IsNotFoundErr(err) {
+			return nil
+		}
 	}
 
 	h2, err2 := ntOpenRelative(hDir, &us, desired, opts)

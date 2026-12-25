@@ -260,3 +260,154 @@ func TestNtQueryDirEquivalence(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoveDirRetryDoesNotRetryNonTransientError(t *testing.T) {
+	base := t.TempDir()
+	file := filepath.Join(base, "not_a_dir.txt")
+	if err := os.WriteFile(file, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	ext, err := winapi.ToExtendedPath(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newStats()
+	sb := winapi.NewScratch()
+	start := time.Now()
+	(&Options{Retries: 40, Engine: "win32"}).removeDirRetry(&dirTask{path: ext}, s, sb)
+	dur := time.Since(start)
+	if dur > 500*time.Millisecond {
+		t.Fatalf("非瞬时错误不应按 Retries=40 重试（耗时 %s）", dur)
+	}
+	if atomic.LoadInt64(&s.ErrCount) != 1 {
+		t.Fatalf("应记录 1 条删除错误，实际 %d", s.ErrCount)
+	}
+}
+
+// TestRemoveLeafRelNoPathFallback 验证相对句柄删除失败时不再回退按 parentPath 拼接的全路径删除，
+// 避免祖先被改名/替换为链接后误删别名目的地里的同名文件。
+func TestRemoveLeafRelNoPathFallback(t *testing.T) {
+	base := t.TempDir()
+	actualDir := filepath.Join(base, "actual")
+	decoyDir := filepath.Join(base, "decoy")
+	if err := os.MkdirAll(actualDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(decoyDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	locked := filepath.Join(actualDir, "target.txt")
+	if err := os.WriteFile(locked, []byte("locked"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	decoy := filepath.Join(decoyDir, "target.txt")
+	if err := os.WriteFile(decoy, []byte("SAFE-DECOY"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	p16, _ := syscall.UTF16PtrFromString(locked)
+	hLock, err := syscall.CreateFile(p16, syscall.GENERIC_READ, syscall.FILE_SHARE_READ, nil, syscall.OPEN_EXISTING, syscall.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.CloseHandle(hLock)
+
+	actualExt, _ := winapi.ToExtendedPath(actualDir)
+	sb := winapi.NewScratch()
+	hDir, err := winapi.OpenDirForRelative(actualExt, sb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.CloseHandle(hDir)
+
+	s := newStats()
+	(&Options{Retries: 0, Engine: "ntrel"}).removeLeafRelRetry(hDir, decoyDir, "target.txt", 0, s, sb)
+	if atomic.LoadInt64(&s.ErrCount) != 1 {
+		t.Fatalf("被占用文件应记录 1 条错误，实际 %d（files=%d）", s.ErrCount, s.Files)
+	}
+	if b, err := os.ReadFile(decoy); err != nil || string(b) != "SAFE-DECOY" {
+		t.Fatalf("回退全路径误删了 decoy 文件: %q err=%v", string(b), err)
+	}
+}
+
+// TestRemoveRelDirEmptyAndNotEmpty 验证相对句柄删除空目录成功、非空目录如实返回 DirNotEmpty 而非误报成功。
+func TestRemoveRelDirEmptyAndNotEmpty(t *testing.T) {
+	base := t.TempDir()
+	parent := filepath.Join(base, "parent")
+	emptyDir := filepath.Join(parent, "empty_dir")
+	nonEmptyDir := filepath.Join(parent, "nonempty_dir")
+	for _, d := range []string{emptyDir, nonEmptyDir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(nonEmptyDir, "keep.txt"), []byte("keep"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	ext, _ := winapi.ToExtendedPath(parent)
+	sb := winapi.NewScratch()
+	hParent, err := winapi.OpenDirForRelative(ext, sb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.CloseHandle(hParent)
+
+	s := newStats()
+	opt := &Options{Retries: 0, Engine: "ntrel"}
+	opt.removeRelDirRetry(hParent, "empty_dir", emptyDir, s, sb)
+	opt.removeRelDirRetry(hParent, "nonempty_dir", nonEmptyDir, s, sb)
+	if atomic.LoadInt64(&s.Dirs) != 1 {
+		t.Fatalf("应恰好删除 1 个空目录，实际 %d（nonempty 存在=%v）", s.Dirs, existsPath(nonEmptyDir))
+	}
+	if atomic.LoadInt64(&s.DirNotEmpty) != 1 || atomic.LoadInt64(&s.ErrCount) != 0 {
+		t.Fatalf("非空目录应记 1 次 DirNotEmpty 且不记错误, 实际 DirNotEmpty=%d ErrCount=%d samples=%v",
+			s.DirNotEmpty, s.ErrCount, s.ErrSamples())
+	}
+	if existsPath(emptyDir) {
+		t.Fatal("空目录应已被删除")
+	}
+	if !existsPath(nonEmptyDir) || !existsPath(filepath.Join(nonEmptyDir, "keep.txt")) {
+		t.Fatal("非空目录及其文件不应被误删")
+	}
+}
+
+func existsPath(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+// TestRemoveRelDirNoPathFallback 验证相对目录删除失败时不回退按 path 删除，避免误删别名路径上的空目录。
+func TestRemoveRelDirNoPathFallback(t *testing.T) {
+	base := t.TempDir()
+	actualParent := filepath.Join(base, "actual_parent")
+	sub := filepath.Join(actualParent, "sub")
+	decoyDir := filepath.Join(base, "decoy_empty")
+	for _, d := range []string{sub, decoyDir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 以不共享模式占用 sub 目录句柄，使相对句柄删除必然失败
+	sub16, _ := syscall.UTF16PtrFromString(sub)
+	hLock, err := syscall.CreateFile(sub16, syscall.GENERIC_READ, 0, nil, syscall.OPEN_EXISTING, 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS */, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.CloseHandle(hLock)
+
+	ext, _ := winapi.ToExtendedPath(actualParent)
+	sb := winapi.NewScratch()
+	hParent, err := winapi.OpenDirForRelative(ext, sb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.CloseHandle(hParent)
+
+	s := newStats()
+	(&Options{Retries: 0, Engine: "ntrel"}).removeRelDirRetry(hParent, "sub", decoyDir, s, sb)
+	if atomic.LoadInt64(&s.ErrCount) != 1 {
+		t.Fatalf("被占用目录应记录 1 条错误，实际 %d (dirNotEmpty=%d, dirs=%d)", s.ErrCount, s.DirNotEmpty, s.Dirs)
+	}
+	if _, err := os.Stat(decoyDir); err != nil {
+		t.Fatalf("回退全路径误删了 decoy 空目录: %v", err)
+	}
+}

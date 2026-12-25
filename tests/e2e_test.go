@@ -130,6 +130,14 @@ func makeTree(t *testing.T, path string, n int) {
 	}
 }
 
+func makeJunctionE2E(link, target string) error {
+	out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("mklink /J failed: %v: %s", err, string(out))
+	}
+	return nil
+}
+
 func exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
@@ -514,6 +522,9 @@ func TestE2E_Logging(t *testing.T) {
 		if screenLines > 12 {
 			t.Fatalf("屏幕明细超过 12 条: %d", screenLines)
 		}
+		if !strings.Contains(r.Stderr, "未完全删净") || !strings.Contains(r.Stderr, "非空目录") {
+			t.Fatalf("警告应同时说明未删文件/链接与非空残留目录:\n%s", r.Stderr)
+		}
 	})
 
 	t.Run("detach_foreground_and_bg_share_log", func(t *testing.T) {
@@ -773,6 +784,61 @@ func TestE2E_BypassVariantsAndDryClean(t *testing.T) {
 		}
 		if countFiles(d) != 20 {
 			t.Fatal("改名失败仍不应回退删除文件")
+		}
+	})
+}
+
+func TestE2E_AliasBypassAndInternalGuard(t *testing.T) {
+	t.Run("junction_alias_cannot_bypass_cwd_guard", func(t *testing.T) {
+		base := t.TempDir()
+		real := filepath.Join(base, "real")
+		child := filepath.Join(real, "child")
+		if err := os.MkdirAll(child, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(child, "keep.txt"), []byte("keep"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		alias := filepath.Join(base, "alias")
+		if err := makeJunctionE2E(alias, base); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(alias, "real", "child")
+		r := runCapture(t, testBin, child, "", nil, "-f", target)
+		if r.ExitCode != 1 {
+			t.Fatalf("别名指向 CWD 必须被拦截返回退出码 1，实际 %d\nstdout=%s\nstderr=%s", r.ExitCode, r.Stdout, r.Stderr)
+		}
+		if !strings.Contains(r.Stderr, "当前工作目录") {
+			t.Fatalf("缺少 CWD 保护说明:\n%s", r.Stderr)
+		}
+		if _, err := os.Stat(filepath.Join(child, "keep.txt")); err != nil {
+			t.Fatal("别名绕过导致 CWD 内文件被删！")
+		}
+	})
+
+	t.Run("internal_trash_rejects_external_invocation", func(t *testing.T) {
+		sb := t.TempDir()
+		trashDir := filepath.Join(sb, ".fdel-trash-user_data-12345-1")
+		if err := os.MkdirAll(trashDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		keep := filepath.Join(trashDir, "keep.txt")
+		if err := os.WriteFile(keep, []byte("keep"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		// 1) 无令牌：整体拒绝
+		r1 := runCapture(t, testBin, sb, "", []string{"FDEL_BG_TOKEN="}, "--internal-trash", trashDir)
+		if r1.ExitCode == 0 || !exists(keep) {
+			t.Fatalf("无令牌内部模式应被拒绝: exit=%d keep=%v stderr=%s", r1.ExitCode, exists(keep), r1.Stderr)
+		}
+		// 2) 有合法格式令牌，但父进程不是同一个 fdel 可执行文件（测试进程直接启动）
+		token := strings.Repeat("a", 64)
+		r2 := runCapture(t, testBin, sb, "", []string{"FDEL_BG_TOKEN=" + token}, "--internal-trash", "--engine=posix", trashDir)
+		if r2.ExitCode == 0 || !exists(keep) {
+			t.Fatalf("外部直接调用内部模式应被拒绝: exit=%d keep=%v stderr=%s", r2.ExitCode, exists(keep), r2.Stderr)
+		}
+		if !strings.Contains(r2.Stderr, "父进程") {
+			t.Fatalf("应说明父进程校验失败:\n%s", r2.Stderr)
 		}
 	})
 }
