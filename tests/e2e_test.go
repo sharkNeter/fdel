@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 var (
@@ -683,11 +684,17 @@ func TestE2E_BypassVariantsAndDryClean(t *testing.T) {
 	t.Run("bypass_variants_rejected_noninteractive", func(t *testing.T) {
 		sb := t.TempDir()
 		logp := filepath.Join(sb, "bypass.log")
-		badInputs := []string{`\\?\C:\Windows`, `C:\Windows.`, `C:`, `C:\PROGRA~1`}
+		badInputs := []string{`\\?\C:\Windows`, `C:\Windows.`, `C:`}
+		// 8.3 短名测试必须基于“系统真实开启了 8.3 且存在该短名”的前提，不能写死 PROGRA~1（GitHub runner 默认关闭 8.3）
+		if short := shortPathOf(`C:\Program Files`); short != "" {
+			badInputs = append(badInputs, short)
+		} else {
+			t.Log("当前卷未开启 8.3 短名或无短路径，跳过短名端到端项（短名单元测试亦按环境自适应跳过）")
+		}
 		for _, in := range badInputs {
 			r := runCapture(t, testBin, sb, "", nil, "-l", logp, in)
 			if r.ExitCode != 1 {
-				t.Fatalf("绕过变体 %q 应返回退出码 1，实际 %d", in, r.ExitCode)
+				t.Fatalf("绕过变体 %q 应返回退出码 1，实际 %d\nstdout=%s\nstderr=%s", in, r.ExitCode, r.Stdout, r.Stderr)
 			}
 			if !strings.Contains(r.Stderr, "原因：") || !strings.Contains(r.Stderr, "提示：") {
 				t.Fatalf("变体拦截提示格式不符 (%q):\n%s", in, r.Stderr)
@@ -755,6 +762,28 @@ func TestE2E_BypassVariantsAndDryClean(t *testing.T) {
 			t.Fatal("改名失败仍不应回退删除文件")
 		}
 	})
+}
+
+// shortPathOf 返回指定目录的真实 8.3 短路径；若系统/卷未开启 8.3（返回长路径本身）则返回空串。
+func shortPathOf(p string) string {
+	p16, err := syscall.UTF16PtrFromString(p)
+	if err != nil {
+		return ""
+	}
+	buf := make([]uint16, 1024)
+	r, _, _ := syscall.NewLazyDLL("kernel32.dll").NewProc("GetShortPathNameW").Call(
+		uintptr(unsafe.Pointer(p16)),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(len(buf)),
+	)
+	if r == 0 || r >= uintptr(len(buf)) {
+		return ""
+	}
+	s := syscall.UTF16ToString(buf[:r])
+	if strings.Contains(s, "~") {
+		return s
+	}
+	return ""
 }
 
 func tailString(s string, n int) string {

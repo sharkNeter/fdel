@@ -6,8 +6,32 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"unsafe"
 )
+
+// shortPathForTest 获取目标真实存在的 8.3 短路径（未开启 8.3 时返回空串）。
+func shortPathForTest(p string) string {
+	p16, err := syscall.UTF16PtrFromString(p)
+	if err != nil {
+		return ""
+	}
+	buf := make([]uint16, 1024)
+	r, _, _ := syscall.NewLazyDLL("kernel32.dll").NewProc("GetShortPathNameW").Call(
+		uintptr(unsafe.Pointer(p16)),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(len(buf)),
+	)
+	if r == 0 || r >= uintptr(len(buf)) {
+		return ""
+	}
+	s := syscall.UTF16ToString(buf[:r])
+	if strings.Contains(s, "~") {
+		return s
+	}
+	return ""
+}
 
 func TestSafetyGuardsNoBypass(t *testing.T) {
 	if _, err := CheckTargetSafety(`C:\`); err == nil {
@@ -90,15 +114,17 @@ func TestSafetyBypassVariantsAndExtraFolders(t *testing.T) {
 		}
 	}
 
-	// 8.3 短文件名绕过测试（若目标短路径在本机真实存在则必须拦截）
-	if _, err := os.Stat(`C:\PROGRA~1`); err == nil {
-		if got, err := CheckTargetSafety(`C:\PROGRA~1`); err == nil {
-			t.Fatalf("8.3 短名 PROGRA~1 绕过了 Program Files 保护: returned %q", got)
+	// 8.3 短文件名绕过测试（仅当目标真实存在 8.3 短名时才测，兼容未开启 8.3 的 CI 环境）
+	for _, target := range []string{`C:\Program Files`, filepath.Join(sysRoot)} {
+		short := shortPathForTest(target)
+		if short == "" {
+			continue
 		}
-	}
-	if _, err := os.Stat(`C:\WINDOW~1`); err == nil {
-		if got, err := CheckTargetSafety(`C:\WINDOW~1`); err == nil {
-			t.Fatalf("8.3 短名 WINDOW~1 绕过了 Windows 保护: returned %q", got)
+		if _, err := os.Stat(short); err != nil {
+			continue
+		}
+		if got, err := CheckTargetSafety(short); err == nil {
+			t.Fatalf("8.3 短名 %s 绕过了保护 (%s): returned %q", short, target, got)
 		}
 	}
 

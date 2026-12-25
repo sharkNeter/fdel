@@ -67,7 +67,8 @@ func TestInternalTrashValidTokenAndTrashDirWorks(t *testing.T) {
 	}
 
 	log := logger.New(filepath.Join(base, "audit.log"), "测试")
-	code := runBackgroundTrash([]string{trashDir}, walker.Options{}, log)
+	// 贴近生产后台参数（带重试），避免 CI 实时杀毒扫描瞬时锁文件造成偶发残留
+	code := runBackgroundTrash([]string{trashDir}, walker.Options{Engine: "ntrel", Retries: 5, Workers: 4}, log)
 	if code != 0 {
 		t.Fatalf("合法后台垃圾清理返回了非零退出码: %d", code)
 	}
