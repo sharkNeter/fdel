@@ -164,7 +164,7 @@ func TestE2E_Interactive(t *testing.T) {
 		sb := t.TempDir()
 		d := filepath.Join(sb, "t1")
 		makeTree(t, d, 500)
-		r := runCapture(t, testBin, sb, "n\n", nil, "-i", d)
+		r := runCapture(t, testBin, sb, "n\n", nil, d)
 		if !exists(d) {
 			t.Fatal("输入 n 后目标未被保留")
 		}
@@ -177,7 +177,7 @@ func TestE2E_Interactive(t *testing.T) {
 		sb := t.TempDir()
 		d := filepath.Join(sb, "t1")
 		makeTree(t, d, 500)
-		r := runCapture(t, testBin, sb, "n\n", nil, "-i", d)
+		r := runCapture(t, testBin, sb, "n\n", nil, d)
 		if !strings.Contains(r.Stdout, "500") || !strings.Contains(r.Stdout, "文件夹") {
 			t.Fatal("未列出文件数量详情")
 		}
@@ -187,7 +187,7 @@ func TestE2E_Interactive(t *testing.T) {
 		sb := t.TempDir()
 		d := filepath.Join(sb, "t1")
 		makeTree(t, d, 50)
-		r := runCapture(t, testBin, sb, "n\n", nil, "-i", d)
+		r := runCapture(t, testBin, sb, "n\n", nil, d)
 		parts := strings.SplitN(r.Stdout, "正在只读统计", 2)
 		if len(parts) < 2 || !strings.Contains(parts[0], d) {
 			t.Fatal("统计前未显示完整路径")
@@ -198,7 +198,7 @@ func TestE2E_Interactive(t *testing.T) {
 		sb := t.TempDir()
 		d := filepath.Join(sb, "t1")
 		makeTree(t, d, 50)
-		runCapture(t, testBin, sb, "\n", nil, "-i", d)
+		runCapture(t, testBin, sb, "\n", nil, d)
 		if !exists(d) {
 			t.Fatal("直接回车未默认取消")
 		}
@@ -208,7 +208,7 @@ func TestE2E_Interactive(t *testing.T) {
 		sb := t.TempDir()
 		d := filepath.Join(sb, "t1")
 		makeTree(t, d, 50)
-		runCapture(t, testBin, sb, "asdf\n", nil, "-i", d)
+		runCapture(t, testBin, sb, "asdf\n", nil, d)
 		if !exists(d) {
 			t.Fatal("乱输字符未默认取消")
 		}
@@ -218,7 +218,7 @@ func TestE2E_Interactive(t *testing.T) {
 		sb := t.TempDir()
 		d := filepath.Join(sb, "t1")
 		makeTree(t, d, 50)
-		r := runCapture(t, testBin, sb, "y\n", nil, "-i", d)
+		r := runCapture(t, testBin, sb, "y\n", nil, d)
 		if exists(d) {
 			t.Fatal("输入 y 后目录未删除")
 		}
@@ -233,7 +233,7 @@ func TestE2E_Interactive(t *testing.T) {
 		f := filepath.Join(sb, "file1.txt")
 		makeTree(t, d, 30)
 		os.WriteFile(f, []byte("hello"), 0644)
-		r := runCapture(t, testBin, sb, "y\n", nil, "-i", d, f, filepath.Join(sb, "not_exist"))
+		r := runCapture(t, testBin, sb, "y\n", nil, d, f, filepath.Join(sb, "not_exist"))
 		if exists(d) || exists(f) {
 			t.Fatal("多目标未删干净")
 		}
@@ -255,11 +255,11 @@ func TestE2E_Interactive(t *testing.T) {
 		}
 	})
 
-	t.Run("09_noninteractive_direct_delete", func(t *testing.T) {
+	t.Run("09_force_direct_delete", func(t *testing.T) {
 		sb := t.TempDir()
 		d := filepath.Join(sb, "node_modules")
 		makeTree(t, d, 100)
-		runCapture(t, testBin, sb, "", nil, d)
+		runCapture(t, testBin, sb, "", nil, "-f", d)
 		if exists(d) {
 			t.Fatal("非交互模式未直接删除")
 		}
@@ -270,7 +270,7 @@ func TestE2E_Interactive(t *testing.T) {
 		d := filepath.Join(sb, "detach_me")
 		makeTree(t, d, 800)
 		logp := filepath.Join(sb, "detach.log")
-		runCapture(t, testBin, sb, "d\n", nil, "-i", "-l", logp, d)
+		runCapture(t, testBin, sb, "d\n", nil, "-l", logp, d)
 		if exists(d) {
 			t.Fatal("输入 d 后原目录未释放/删除")
 		}
@@ -301,11 +301,24 @@ func TestE2E_Interactive(t *testing.T) {
 		}
 	})
 
+	t.Run("15_removed_i_flag_rejected", func(t *testing.T) {
+		sb := t.TempDir()
+		d := filepath.Join(sb, "keep_no_i")
+		makeTree(t, d, 10)
+		r := runCapture(t, testBin, sb, "y\n", nil, "-i", d)
+		if r.ExitCode == 0 {
+			t.Fatal("已移除的 -i 参数应被当作未知参数拒绝（非零退出码）")
+		}
+		if !exists(d) || countFiles(d) != 10 {
+			t.Fatal("非法 -i 调用不应删除目录")
+		}
+	})
+
 	t.Run("12_sensitive_prompt_enter_cancel_keeps_dir", func(t *testing.T) {
 		prot := t.TempDir()
 		makeTree(t, prot, 20)
-		// 在 prot 中执行 fdel -i "." -> 敏感保护拦截 -> 只显示原因与对应提示 -> 直接回车取消退出
-		r := runCapture(t, testBin, prot, "\n", nil, "-i", ".")
+		// 在 prot 中执行 fdel "."（默认交互）-> 敏感保护拦截 -> 只显示原因与对应提示 -> 直接回车取消退出
+		r := runCapture(t, testBin, prot, "\n", nil, ".")
 		if !exists(prot) || countFiles(prot) != 20 {
 			t.Fatal("取消后敏感目录内文件未完整保留")
 		}
@@ -329,7 +342,7 @@ func TestE2E_Interactive(t *testing.T) {
 		makeTree(t, newDir, 40)
 
 		// 即使 stdin 里预先塞入了后续路径和 y，敏感全拦截也只读一次回车即退出，绝不读取或删除后续目标
-		r := runCapture(t, testBin, prot, "\n"+newDir+"\ny\n", nil, "-i", ".")
+		r := runCapture(t, testBin, prot, "\n"+newDir+"\ny\n", nil, ".")
 		if r.ExitCode != 0 {
 			t.Fatalf("敏感全拦截回车取消应正常退出码 0，实际 %d:\n%s", r.ExitCode, r.Stdout)
 		}
@@ -348,7 +361,7 @@ func TestE2E_Interactive(t *testing.T) {
 		prot := t.TempDir()
 		makeTree(t, prot, 15)
 		logp := filepath.Join(prot, "..", "sens.log")
-		r := runCapture(t, testBin, prot, "", nil, "-l", logp, ".")
+		r := runCapture(t, testBin, prot, "", nil, "-f", "-l", logp, ".")
 		if r.ExitCode != 1 {
 			t.Fatalf("敏感目录非交互拒绝应返回退出码 1，实际 %d", r.ExitCode)
 		}
@@ -369,7 +382,7 @@ func TestE2E_Logging(t *testing.T) {
 		sb := t.TempDir()
 		d := filepath.Join(sb, "auto_target")
 		makeTree(t, d, 50)
-		runCapture(t, testBin, sb, "", nil, d) // 不传 FDEL_LOG_FILE 环境变量、不传 -l
+		runCapture(t, testBin, sb, "", nil, "-f", d) // 不传 FDEL_LOG_FILE 环境变量、不传 -l
 		defaultLog := filepath.Join(filepath.Dir(testBin), "logs", "fdel.log")
 		txt := readLog(t, defaultLog)
 		if !strings.Contains(txt, d) || !strings.Contains(txt, "主程序执行完毕") {
@@ -384,7 +397,7 @@ func TestE2E_Logging(t *testing.T) {
 		c1 := filepath.Join(sb, "c1.log")
 		d1 := filepath.Join(sb, "d1")
 		makeTree(t, d1, 10)
-		runCapture(t, testBin, sb, "", nil, "--log-file", c1, d1)
+		runCapture(t, testBin, sb, "", nil, "-f", "--log-file", c1, d1)
 		if !strings.Contains(readLog(t, c1), d1) {
 			t.Fatal("--log-file 未生效")
 		}
@@ -394,7 +407,7 @@ func TestE2E_Logging(t *testing.T) {
 		envLog := filepath.Join(sb, "env_should_not.log")
 		d2 := filepath.Join(sb, "d2")
 		makeTree(t, d2, 10)
-		runCapture(t, testBin, sb, "", []string{"FDEL_LOG_FILE=" + envLog}, "-l", c2, d2)
+		runCapture(t, testBin, sb, "", []string{"FDEL_LOG_FILE=" + envLog}, "-f", "-l", c2, d2)
 		if !strings.Contains(readLog(t, c2), d2) {
 			t.Fatal("-l 未写入目标日志文件")
 		}
@@ -405,7 +418,7 @@ func TestE2E_Logging(t *testing.T) {
 		// 环境变量单独生效
 		d3 := filepath.Join(sb, "d3")
 		makeTree(t, d3, 10)
-		runCapture(t, testBin, sb, "", []string{"FDEL_LOG_FILE=" + envLog}, d3)
+		runCapture(t, testBin, sb, "", []string{"FDEL_LOG_FILE=" + envLog}, "-f", d3)
 		if !strings.Contains(readLog(t, envLog), d3) {
 			t.Fatal("环境变量 FDEL_LOG_FILE 未生效")
 		}
@@ -418,7 +431,7 @@ func TestE2E_Logging(t *testing.T) {
 		dCancel := filepath.Join(sb, "cancel_dir")
 		makeTree(t, dCancel, 10)
 		cLog1 := filepath.Join(sb, "cancel.log")
-		runCapture(t, testBin, sb, "n\n", nil, "-i", "-l", cLog1, dCancel)
+		runCapture(t, testBin, sb, "n\n", nil, "-l", cLog1, dCancel)
 		if !exists(dCancel) || !strings.Contains(readLog(t, cLog1), "用户取消") {
 			t.Fatal("取消操作未记入日志或误删了目录")
 		}
@@ -434,7 +447,7 @@ func TestE2E_Logging(t *testing.T) {
 
 		// 安全拦截 C:\
 		cLog3 := filepath.Join(sb, "reject.log")
-		r := runCapture(t, testBin, sb, "", nil, "-l", cLog3, "C:\\")
+		r := runCapture(t, testBin, sb, "", nil, "-f", "-l", cLog3, "C:\\")
 		if r.ExitCode != 1 || !strings.Contains(readLog(t, cLog3), "安全策略拒绝处理") {
 			t.Fatalf("安全拒绝未写日志或退出码异常: exit=%d log=%s", r.ExitCode, readLog(t, cLog3))
 		}
@@ -443,7 +456,7 @@ func TestE2E_Logging(t *testing.T) {
 		home, _ := os.UserHomeDir()
 		desktop := filepath.Join(home, "Desktop")
 		cLog4 := filepath.Join(sb, "desktop.log")
-		rDesk := runCapture(t, testBin, sb, "", nil, "-l", cLog4, desktop)
+		rDesk := runCapture(t, testBin, sb, "", nil, "-f", "-l", cLog4, desktop)
 		if rDesk.ExitCode != 1 || !strings.Contains(rDesk.Stderr, "桌面") || !strings.Contains(rDesk.Stderr, "提示：") {
 			t.Fatalf("桌面目录本身应被安全拦截: exit=%d stderr=%s", rDesk.ExitCode, rDesk.Stderr)
 		}
@@ -476,7 +489,7 @@ func TestE2E_Logging(t *testing.T) {
 		}
 
 		logp := filepath.Join(sb, "lock.log")
-		r := runCapture(t, testBin, sb, "", nil, "-r=0", "-l", logp, lockDir)
+		r := runCapture(t, testBin, sb, "", nil, "-f", "-r=0", "-l", logp, lockDir)
 		txt := readLog(t, logp)
 		for _, n := range names {
 			if !strings.Contains(txt, n) {
@@ -508,7 +521,7 @@ func TestE2E_Logging(t *testing.T) {
 		d := filepath.Join(sb, "bg_test")
 		makeTree(t, d, 300)
 		logp := filepath.Join(sb, "both.log")
-		runCapture(t, testBin, sb, "", nil, "-d", "-l", logp, d)
+		runCapture(t, testBin, sb, "", nil, "-f", "-d", "-l", logp, d)
 		if exists(d) {
 			t.Fatal("-d 未立即释放目录")
 		}
@@ -593,7 +606,7 @@ func TestE2E_DetachAndSafetyGuards(t *testing.T) {
 		defer syscall.CloseHandle(h)
 
 		logp := filepath.Join(sb, "detach_fail.log")
-		r := runCapture(t, testBin, sb, "", nil, "-d", "-l", logp, d)
+		r := runCapture(t, testBin, sb, "", nil, "-f", "-d", "-l", logp, d)
 		if r.ExitCode != 1 {
 			t.Fatalf("改名失败必须返回退出码 1，实际 %d\nstdout=%s\nstderr=%s", r.ExitCode, r.Stdout, r.Stderr)
 		}
@@ -624,7 +637,7 @@ func TestE2E_DetachAndSafetyGuards(t *testing.T) {
 		logp := filepath.Join(base, "anc.log")
 
 		// 在 cwdDir 中传 ".."（指向 parentDir），应作为当前工作目录的上级被拦截
-		r := runCapture(t, testBin, cwdDir, "", nil, "-l", logp, "..")
+		r := runCapture(t, testBin, cwdDir, "", nil, "-f", "-l", logp, "..")
 		if r.ExitCode != 1 {
 			t.Fatalf("上级目录 .. 必须返回退出码 1，实际 %d", r.ExitCode)
 		}
@@ -637,7 +650,7 @@ func TestE2E_DetachAndSafetyGuards(t *testing.T) {
 
 		// 但 cwdDir 内部自己的普通子目录允许正常删除（保护不误伤子目录）
 		subInCwd := filepath.Join(cwdDir, "deep")
-		r2 := runCapture(t, testBin, cwdDir, "", nil, "-l", logp, subInCwd)
+		r2 := runCapture(t, testBin, cwdDir, "", nil, "-f", "-l", logp, subInCwd)
 		if r2.ExitCode != 0 || exists(subInCwd) {
 			t.Fatalf("当前目录下的普通子目录应允许正常删除: exit=%d out=%s", r2.ExitCode, r2.Stdout)
 		}
@@ -647,7 +660,7 @@ func TestE2E_DetachAndSafetyGuards(t *testing.T) {
 		// 场景 A：模拟拖拽“程序所在文件夹本身”（如日志中拖入 H:\workspace\fast_delete）
 		sb := t.TempDir()
 		exeDir := filepath.Dir(testBin)
-		r := runCapture(t, testBin, sb, "", nil, exeDir)
+		r := runCapture(t, testBin, sb, "", nil, "-f", exeDir)
 		if r.ExitCode != 1 || !exists(testBin) {
 			t.Fatalf("程序自身所在目录必须被硬保护拒绝删除: exit=%d err=%s", r.ExitCode, r.Stderr)
 		}
@@ -660,17 +673,17 @@ func TestE2E_DetachAndSafetyGuards(t *testing.T) {
 		child := filepath.Join(parentDir, "target_child")
 		makeTree(t, parentDir, 5)
 		makeTree(t, child, 10)
-		rCwd := runCapture(t, testBin, parentDir, "", nil, parentDir)
+		rCwd := runCapture(t, testBin, parentDir, "", nil, "-f", parentDir)
 		if rCwd.ExitCode != 1 || !exists(parentDir) {
 			t.Fatalf("进程工作目录本身必须被拦截: exit=%d", rCwd.ExitCode)
 		}
-		rChild := runCapture(t, testBin, parentDir, "", nil, child)
+		rChild := runCapture(t, testBin, parentDir, "", nil, "-f", child)
 		if rChild.ExitCode != 0 || exists(child) || !exists(filepath.Join(parentDir, "sub")) {
 			t.Fatalf("父目录（CWD）受保护时不应影响其普通子目录删除: exit=%d out=%s", rChild.ExitCode, rChild.Stdout)
 		}
 
 		// 场景 C：交互（拖拽等价）模式下仅显示原因+对应提示并回车退出，目录完好
-		rI := runCapture(t, testBin, parentDir, "\n", nil, "-i", ".", parentDir)
+		rI := runCapture(t, testBin, parentDir, "\n", nil, ".", parentDir)
 		if !exists(parentDir) {
 			t.Fatal("交互模式被拦截的 CWD 目录被误删")
 		}
@@ -692,7 +705,7 @@ func TestE2E_BypassVariantsAndDryClean(t *testing.T) {
 			t.Log("当前卷未开启 8.3 短名或无短路径，跳过短名端到端项（短名单元测试亦按环境自适应跳过）")
 		}
 		for _, in := range badInputs {
-			r := runCapture(t, testBin, sb, "", nil, "-l", logp, in)
+			r := runCapture(t, testBin, sb, "", nil, "-f", "-l", logp, in)
 			if r.ExitCode != 1 {
 				t.Fatalf("绕过变体 %q 应返回退出码 1，实际 %d\nstdout=%s\nstderr=%s", in, r.ExitCode, r.Stdout, r.Stderr)
 			}
@@ -738,7 +751,7 @@ func TestE2E_BypassVariantsAndDryClean(t *testing.T) {
 		}
 		defer syscall.CloseHandle(h)
 
-		r := runCapture(t, testBin, sb, "", nil, "-d", "--json", "-l", filepath.Join(sb, "j.log"), d)
+		r := runCapture(t, testBin, sb, "", nil, "-f", "-d", "--json", "-l", filepath.Join(sb, "j.log"), d)
 		if r.ExitCode != 1 {
 			t.Fatalf("改名失败应返回退出码 1，实际 %d", r.ExitCode)
 		}
@@ -760,6 +773,81 @@ func TestE2E_BypassVariantsAndDryClean(t *testing.T) {
 		}
 		if countFiles(d) != 20 {
 			t.Fatal("改名失败仍不应回退删除文件")
+		}
+	})
+}
+
+func TestE2E_DefaultInteractiveMode(t *testing.T) {
+	t.Run("cli_default_prompts_and_deletes_on_y", func(t *testing.T) {
+		sb := t.TempDir()
+		d := filepath.Join(sb, "cli_default_target")
+		makeTree(t, d, 30)
+		// 不传 -i 也不传 -f：默认应进入交互确认
+		r := runCapture(t, testBin, sb, "y\n", nil, d)
+		if !strings.Contains(r.Stdout, "请输入选择") {
+			t.Fatalf("命令行默认未进入交互确认界面:\n%s", r.Stdout)
+		}
+		if exists(d) {
+			t.Fatal("默认交互确认输入 y 后应执行删除")
+		}
+	})
+
+	t.Run("cli_default_enter_or_eof_cancels", func(t *testing.T) {
+		sb := t.TempDir()
+		for _, tc := range []struct {
+			name  string
+			stdin string
+		}{{"enter", "\n"}, {"n_input", "n\n"}, {"eof_empty", ""}} {
+			d := filepath.Join(sb, "keep_"+tc.name)
+			makeTree(t, d, 10)
+			r := runCapture(t, testBin, sb, tc.stdin, nil, d)
+			if !exists(d) || countFiles(d) != 10 {
+				t.Fatalf("%s：未确认时不应删除任何文件", tc.name)
+			}
+			if r.ExitCode != 0 {
+				t.Fatalf("%s：用户取消应返回退出码 0，实际 %d", tc.name, r.ExitCode)
+			}
+		}
+	})
+
+	t.Run("force_and_dryrun_skip_but_json_does_not", func(t *testing.T) {
+		sb := t.TempDir()
+
+		dForce := filepath.Join(sb, "by_force_long")
+		makeTree(t, dForce, 10)
+		r1 := runCapture(t, testBin, sb, "", nil, "--force", dForce)
+		if exists(dForce) || strings.Contains(r1.Stdout, "请输入选择") {
+			t.Fatalf("--force 应跳过确认直接删除: exists=%v\n%s", exists(dForce), r1.Stdout)
+		}
+
+		// --json 不带 -f：不得跳过确认（回车取消则不删；输入 y 确认后才删并输出 JSON）
+		dJSONKeep := filepath.Join(sb, "by_json_keep")
+		makeTree(t, dJSONKeep, 10)
+		rKeep := runCapture(t, testBin, sb, "\n", nil, "--json", dJSONKeep)
+		if !exists(dJSONKeep) || !strings.Contains(rKeep.Stdout, "请输入选择") {
+			t.Fatalf("--json 不带 -f 时也必须先交互确认（回车取消不删）: exists=%v\n%s", exists(dJSONKeep), rKeep.Stdout)
+		}
+
+		dJSONYes := filepath.Join(sb, "by_json_yes")
+		makeTree(t, dJSONYes, 10)
+		rYes := runCapture(t, testBin, sb, "y\n", nil, "--json", dJSONYes)
+		if exists(dJSONYes) || !strings.Contains(rYes.Stdout, `"files"`) {
+			t.Fatalf("--json 确认 y 后应删除并输出 JSON: exists=%v\n%s", exists(dJSONYes), rYes.Stdout)
+		}
+
+		// -f --json：跳过确认直接输出纯 JSON
+		dJSONF := filepath.Join(sb, "by_json_force")
+		makeTree(t, dJSONF, 10)
+		r2 := runCapture(t, testBin, sb, "", nil, "-f", "--json", dJSONF)
+		if exists(dJSONF) || !strings.Contains(r2.Stdout, `"files"`) || strings.Contains(r2.Stdout, "请输入选择") {
+			t.Fatalf("-f --json 应跳过确认输出纯 JSON: exists=%v\n%s", exists(dJSONF), r2.Stdout)
+		}
+
+		dDry := filepath.Join(sb, "by_dryrun_auto")
+		makeTree(t, dDry, 10)
+		r3 := runCapture(t, testBin, sb, "", nil, "--dry-run", dDry)
+		if !exists(dDry) || strings.Contains(r3.Stdout, "请输入选择") || !strings.Contains(r3.Stdout, "10 个文件") {
+			t.Fatalf("--dry-run 只统计不删除，应自动跳过确认: exists=%v\n%s", exists(dDry), r3.Stdout)
 		}
 	})
 }

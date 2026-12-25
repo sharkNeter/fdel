@@ -1,9 +1,9 @@
 <h1 align="center">Fast Delete — Windows 快速删除工具</h1>
 
-<p align="center">  
-  <img src="https://github.com/sharkNeter/fdel/actions/workflows/ci.yml/badge.svg" alt="CI">  
-  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-blue" alt="Platform">  
-  <img src="https://img.shields.io/badge/license-MIT-green" alt="License">  
+<p align="center">    
+  <img src="https://github.com/sharkNeter/fdel/actions/workflows/ci.yml/badge.svg" alt="CI">    
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-blue" alt="Platform">    
+  <img src="https://img.shields.io/badge/license-MIT-green" alt="License">    
 </p>
 
 `fdel` 是一个专为 Windows 平台设计的快速删除工具，专门针对 **`node_modules`、`.venv` / `venv`、`target`** 这类“文件多、目录深、碎文件海量”的场景设计。
@@ -17,7 +17,7 @@
 - **`--detach` 秒释放**：仅对普通目录用 `MoveFileExW` 在**同目录内原子改名**，改为同级目录 **`.fdel-trash-<原目录名>-<pid>-<序号>`**；非法字符自动替换、超长原名自动截断以保证不超 Windows 组件长度上限），**几毫秒到零点几秒内让原路径空出**（可立即执行 `npm install`），真实文件由**无窗口后台子进程**删除；自动归并清理同格式历史目录。
 - **超长路径支持**：全程使用 `\\?\` 扩展长度路径，实测可正常删除**超过 980 字符**的深层嵌套路径。
 - **链接安全**：遇到符号链接 / Junction（`FILE_ATTRIBUTE_REPARSE_POINT`）只删除链接本身，绝不进入目标目录；即使根目标本身是链接，也只删链接、不碰指向的真实目录。
-- **拖拽安全确认**：把文件夹或文件拖到 `fdel.exe` 图标上时，会**先列出所有原始完整路径 → 只读扫描统计大小与文件数 → 二次确认后才开始删除**；默认按回车取消，防止误操作。
+- **默认二次确认**：无论拖拽到图标还是终端执行命令，默认都**先列出完整路径 → 只读扫描统计大小与文件数 → 二次确认后才删除**（回车默认取消）；加 `-f` 跳过确认直接删除。
 - **只读与锁文件处理**：只读属性通过 `FileDispositionInfoEx` 的 `IGNORE_READONLY_ATTRIBUTE` 直接忽略；遇到被占用的文件仅做毫秒级轻量重试（默认 2 次），不会陷入长时间重试等待，剩余未删项清晰列出并记入日志。
 
 ---
@@ -61,35 +61,49 @@
    |    `d`    | 秒释放后删除     | 先把普通目录改名为同级 `.fdel-trash-<原名>` 腾出原路径，后台删除真实文件（改名失败直接报错退出） |
    | `n` 或直接回车 | **取消（默认）** | 不删除任何文件，安全退出                                              |
 
-### 2. 终端命令
+### 2. 终端使用（命令行）
+
+> 命令行与拖拽规则一致：**默认进入交互确认模式**（列出完整路径与只读统计详情后，输入 `y` 立即删 / `d` 秒释放 / 回车取消）；使用 `-f` 跳过交互确认直接执行。
+
+#### 配置环境变量后全局可用
+
+把 `fdel.exe` **所在的文件夹路径**加入 `Path` 环境变量后，在**任意目录**的终端（CMD / Windows Terminal 等）里直接输入 `fdel` 即可使用。
 
 ```bat
-rem 并行删除多个目标
-fdel.exe node_modules .venv venv
+rem 默认交互确认：先显示路径与详情统计，输 y 立即删、d 秒释放，回车/n 取消
+fdel node_modules .venv venv
 
-rem 秒释放模式：同目录改名腾出原路径，后台删除真实文件（改名失败直接报错退出码 1，不回退原地删除）
-fdel.exe -d node_modules && npm install
+rem 加 -f 跳过交互确认，直接并行删除多个目标
+fdel -f node_modules .venv venv
 
-rem 只统计不删除
-fdel.exe --dry-run node_modules
+rem 全自动秒释放后立刻重装依赖（需加 -f 跳过确认；改名失败返回退出码 1，&& 后不继续执行）
+fdel -f -d node_modules && npm install
 
-rem 在终端里手动开启交互确认
-fdel.exe -i "E:\project\node_modules"
+rem 只统计不删除（本身不删文件，自动跳过确认）
+fdel --dry-run node_modules
 ```
+
+**终端使用注意**：
+
+- **默认确认与跳过方式**：终端不加 `-f` 默认需要确认（回车或输入 `n` 取消，退出码仍为 `0`）；脚本调用或 `&&` 串联命令时请显式加 `-f`。`--json` 只改变输出格式、**不跳过确认**（脚本需用 `fdel -f --json ...`）；只有 `--dry-run`（本身不删文件）会自动跳过确认。
+- **选项写在路径前面**：Go 参数解析遇到第一个非选项参数就会停止解析后续选项，请写 `fdel -f node_modules`，不要写成 `fdel node_modules -f`（后者会把 `-f` 当成一个目录名处理）。
+- **当前工作目录本身受保护**：如果你 `cd` 进了某个目录（如 `node_modules`），在**这个目录里面**执行 `fdel .` 或 `fdel ..` 会被敏感保护拒绝（防止删当前工作环境）；退到上一级目录再执行 `fdel node_modules` 即可正常删除。
+- **退出码**：普通删除及少量文件被占用未删净时默认返回 `0`（保证 `fdel ... && npm install` 不被锁文件打断）；敏感目录被拦截、`-d` 改名失败返回 `1`。脚本需要严格判断是否有未删净残留时，用 `--json` 看 `errors` 是否大于 `0`。
+- **查日志**：每次运行（含取消、只统计、拦截、后台清理）都会在后台自动写入日志，默认在 `fdel.exe` 同目录的 `logs\fdel.log`（屏幕上不打印日志路径提示，保持输出干净）。
 
 ### 参数说明
 
 | 参数                    |   默认值   | 说明                                                                                                                                                            |
 | :-------------------- | :-----: | :------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `-d`, `--detach`      |    关闭   | 秒释放模式：普通目录同目录原子改名为 `.fdel-trash-<原目录名>-<pid>-<序号>` 腾出原路径，后台隐藏进程删除真实文件；单文件/链接不走改名直接删除                                                                          |
-| `-n`, `--dry-run`     |    关闭   | 只统计不删除（输出文件数、目录数、大小与枚举速度）                                                                                                                                     |
+| `-f`, `--force`       |    关闭   | 跳过交互确认直接执行删除（不加 `-f` 时命令行与拖拽均默认二次确认） |
+| `-d`, `--detach`      |    关闭   | 秒释放模式：普通目录同目录原子改名为 `.fdel-trash-<原目录名>-<pid>-<序号>` 腾出原路径，后台隐藏进程删除真实文件；单文件/链接不走改名直接删除（未加 `-f` 时需在确认界面选 `d`；`-f -d` 跳过确认直接秒释放） |
+| `-n`, `--dry-run`     |    关闭   | 只统计不删除（输出文件数、目录数、大小与枚举速度，自动跳过确认）                                                                                                                                     |
 | `-j`, `--workers N`   |  动态 3~8 | 并发线程数（逻辑核数的一半，限制在 `3~8` 之间）                                                                                                                                   |
 | `--engine MODE`       | `ntrel` | 删除引擎：`ntrel`（NT 相对句柄删除，最快）、`win32`（传统 `DeleteFileW` 全路径）、`posix`（句柄忽略只读）                                                                                      |
 | `-r`, `--retries N`   |   `2`   | 遇到文件占用时的前台重试次数（3ms / 6ms 极短退避）                                                                                                                                |
 | `--clean-trash`       |    关闭   | 顺便清理同级目录下遗留的 `.fdel-trash-<原目录名>-<pid>-<序号>` 临时目录                                                                                                             |
-| `-i`, `--interactive` |   自动判断  | 交互确认模式（检测到拖拽启动时自动开启）                                                                                                                                          |
 | `-q`, `--quiet`       |    关闭   | 静默模式：屏幕只输出错误                                                                                                                                                  |
-| `--json`              |    关闭   | 输出 JSON 到标准输出（含 `files` / `dirs` / `links` / `bytes` / `errors` / `elapsed_ms` 与逐项 `results`）。`errors` = 未删文件/链接错误数 + 因残留保留的非空目录数 + 未执行的目标失败数（任何目标失败时均 `> 0`） |
+| `--json`              |    关闭   | 以 JSON 格式输出结果到标准输出（仅改变输出格式，不跳过确认；脚本直跑请配合 `-f` 写成 `fdel -f --json ...`），含 `files` / `dirs` / `links` / `bytes` / `errors` / `elapsed_ms` 与逐项 `results`。`errors` = 未删文件/链接错误数 + 因残留保留的非空目录数 + 未执行的目标失败数（任何目标失败时均 `> 0`） |
 | `--version`           |    —    | 显示版本号                                                                                                                                                         |
 
 ---
@@ -116,6 +130,7 @@ fdel.exe -i "E:\project\node_modules"
 
 > [!IMPORTANT]  
 > 因个别文件被占用而未能删净时，`fdel` 默认退出码仍为 **`0`**，以便 `fdel node_modules && npm install` 不被临时锁文件打断。脚本如需严格判断，请使用 `--json` 检查返回中的 `errors` 字段（此时 `errors > 0`，包含未删项错误、非空目录残留及失败目标数）。以下情况返回非零退出码（`1`）：**敏感目录被安全拦截**、**`-d` 目录改名失败（此时不做任何删除，也不回退原地删除）**、路径解析失败。
+
 
 ### 安全声明（使用前请阅读）
 
@@ -145,7 +160,6 @@ fdel.exe -i "E:\project\node_modules"
 > 尽管如此，句柄化机制不等于“免疫一切竞态”：例如窗口内外部进程向原目录内部新放入的文件仍会被视为目标内容一并删除。因此上述“不可信并发改写环境不要使用”的前提仍然适用。
 
 ---
-
 
 ## 运行日志
 

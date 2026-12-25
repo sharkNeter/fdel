@@ -29,11 +29,11 @@ func printUsage() {
 	fmt.Printf("fdel v%s — Windows 快速删除工具\n\n", version)
 
 	fmt.Print(`用法:
-  fdel [选项] 目录1 [目录2 ...]   并行删除一个或多个目录/文件
+  fdel [选项] 目录1 [目录2 ...]   默认先显示详情并二次确认，输 y/d 回车执行，回车/n 取消
+  fdel -f [选项] 目录1 ...        跳过交互确认直接并行删除（适合脚本或已确认目标）
   fdel -- 目录1 [目录2 ...]       用 -- 分隔选项与路径（删除以 - 开头的目录名时使用）
 
-  也可以把文件夹或文件直接拖到 fdel.exe 图标上：
-  会先列出完整路径与大小详情，经二次确认后才开始删除，并实时显示进度。
+  拖拽到 fdel.exe 图标上同样需要二次确认。
 
 `)
 
@@ -45,53 +45,37 @@ func printUsage() {
 		fmt.Printf("  %-20s  %s\n", "", desc)
 	}
 
+	opt("-f, --force", "跳过交互确认直接执行删除（适合脚本或已确认目标）。")
 	opt("-d, --detach", "秒释放模式：普通目录同目录改名为 .fdel-trash-<原名>-<pid>-<序号>，")
 	cont("瞬间腾出原路径（可马上重装依赖），真实文件由后台隐藏进程删除。")
-	cont("改名失败说明秒释放未生效：直接报错返回退出码 1，不回退原地删除。")
 	cont("单文件或符号链接/Junction 不改名，直接删除文件/链接本身。")
-	opt("-n, --dry-run", "只统计不删除：查看文件数、目录数、链接数、逻辑大小和纯枚举速度。")
+	opt("-n, --dry-run", "只统计不删除：显示文件数、目录数与大小。")
 	opt("-j, --workers N", fmt.Sprintf("并发线程数（默认 %d：逻辑核数的一半，限制在 3~8 之间）。", walker.DefaultWorkers()))
 	opt("--engine MODE", "删除引擎：")
 	cont("ntrel（默认）  相对句柄删除（类 unlinkat 模型，最快）")
 	cont("win32         传统 DeleteFileW 全路径删除（兼容对比用）")
 	cont("posix         句柄删除并忽略只读属性（适合只读文件）")
 
-	opt("-i, --interactive", "交互确认模式：删除前显示详情并二次确认（拖拽图标自动开启）。")
 	opt("-r, --retries N", "遇到文件占用时的前台重试次数（默认 2，毫秒级退避不卡死）。")
 	opt("--clean-trash", "清理同级遗留的 .fdel-trash-<原名>-<pid>-<序号> 临时目录。")
-	opt("-q, --quiet", "静默模式：屏幕只输出错误（注意：审计日志仍然写文件）。")
-	opt("--json", "输出 JSON 结果到屏幕（含 errors/elapsed_ms，日志仍写文件）。")
+	opt("-q, --quiet", "静默模式：屏幕只输出错误。")
+	opt("--json", "结果以 JSON 输出到屏幕。")
 	opt("-l, --log-file PATH", "指定审计日志文件路径（长参数 --log-file 与短参数 -l 等效）。")
 	opt("--log", "兼容保留参数：日志现在始终记录，加不加效果相同。")
 	opt("--version", "显示版本号。")
 
-	fmt.Print(`
-
-安全与退出码:
-  - 敏感目录根本身一律拒绝并说明原因与提示（不可绕过；普通子目录如 .git/Temp 不受影响）：
-    磁盘根、Windows/System32/SysWOW64、Program Files、ProgramData、用户根及 C:\Users、
-    桌面/文档/下载/图片等个人目录根本身、AppData 三根、OneDrive 根、
-    当前工作目录本身及上级、程序自身所在目录；已防 8.3 短名/\\?\ 前缀/尾点空格绕过。
-  - 符号链接 / Junction 只删除链接本身，绝不删除链接指向的真实目录。
-  - 永久删除不进回收站；个别文件被占用未删净时默认仍返回退出码 0，
-    脚本如需严格判断请使用 --json 检查输出中的 errors 字段。
-  - 以下失败情况返回退出码 1：敏感目录被安全拦截、-d 模式目录改名失败、路径解析失败等。
-  - 安全警示：切勿传入不可信路径或拼接外部参数；不要在不可信进程可并发改写
-    目录结构的场景下运行（TOCTOU 固有风险，详见 README 安全声明）。
-
-`)
-
+	fmt.Println()
 	fmt.Println("示例:")
 	ex := func(cmd, desc string) {
 		fmt.Printf("  %-40s  %s\n", cmd, desc)
 	}
-	ex("fdel node_modules .venv venv", "并行删除多个目录")
-	ex("fdel -d node_modules && npm install", "目录改名腾出原路径后立即安装依赖")
-	ex("fdel --dry-run node_modules", "只统计大小和文件数，不删除")
-	ex("fdel -i node_modules", "先列出详情并二次确认后再删")
+	ex("fdel node_modules", "交互确认：先显示详情统计，输 y 删除、回车取消")
+	ex("fdel -f node_modules .venv venv", "跳过确认直接并行删除多个目录")
+	ex("fdel -f -d node_modules && npm install", "跳过确认秒释放后立即安装依赖")
+	ex("fdel --dry-run node_modules", "只统计大小和文件数，不删除（无需确认）")
 	ex(`fdel -l "D:\logs\fdel.log" node_modules`, "指定本次日志写入的自定义路径")
 	ex("fdel --engine win32 node_modules", "使用传统 DeleteFileW 引擎删除")
-	ex("fdel --json node_modules", "输出 JSON 结果，方便脚本调用")
+	ex("fdel -f --json node_modules", "跳过确认并以 JSON 格式输出结果")
 }
 
 func main() {
@@ -99,7 +83,7 @@ func main() {
 	defer restoreConsole()
 
 	var (
-		detach      = flag.Bool("d", false, "秒释放模式：普通目录同目录改名腾出原路径，后台删除真实文件（改名失败报错退出码1，不回退原地删除）")
+		detach      = flag.Bool("d", false, "秒释放模式：普通目录同目录改名腾出原路径，后台删除真实文件")
 		detachLong  = flag.Bool("detach", false, "秒释放模式（同 -d）")
 		dryRun      = flag.Bool("n", false, "只统计不删除")
 		dryRunLong  = flag.Bool("dry-run", false, "只统计不删除（同 -n）")
@@ -112,8 +96,8 @@ func main() {
 		quiet       = flag.Bool("q", false, "静默模式")
 		quietLong   = flag.Bool("quiet", false, "静默模式（同 -q）")
 		jsonOut     = flag.Bool("json", false, "以 JSON 格式输出统计结果（方便脚本调用）")
-		interact    = flag.Bool("i", false, "交互确认模式：删除前列出目标详情并二次确认")
-		interactLng = flag.Bool("interactive", false, "交互确认模式（同 -i）")
+		force       = flag.Bool("f", false, "跳过交互确认直接执行删除")
+		forceLong   = flag.Bool("force", false, "跳过交互确认直接执行删除（同 -f）")
 		logCompat   = flag.Bool("log", false, "兼容参数：现在始终写日志，无需显式加此参数")
 		logFileFlg  = flag.String("log-file", "", "指定日志文件路径（默认 fdel.exe 同目录 logs\\fdel.log）")
 		logShort    = flag.String("l", "", "指定日志文件路径（同 --log-file）")
@@ -141,6 +125,7 @@ func main() {
 		baseOpt.Retries = *retriesLong
 	}
 	useDetach := *detach || *detachLong
+	useForce := *force || *forceLong
 	if baseOpt.Engine != "win32" && baseOpt.Engine != "posix" && baseOpt.Engine != "ntrel" {
 		fmt.Fprintf(os.Stderr, "[错误] 未知 engine: %s（可选 ntrel、win32 或 posix）\n", baseOpt.Engine)
 		os.Exit(1)
@@ -192,20 +177,22 @@ func main() {
 		return
 	}
 
-	interactiveMode := !*jsonOut && (explorerLaunch || *interact || *interactLng)
+	// 默认交互确认（命令行与拖拽一致，均需二次确认）；仅 -f/--force 显式跳过（--dry-run 纯统计不删除除外）。
+	// --json 只改变输出格式，绝不跳过二次确认。
+	interactiveMode := !useForce && !baseOpt.DryRun
 	if interactiveMode {
 		log.Event("模式", "进入交互确认模式，等待用户二次确认...")
 		confirmedTargets, choice := ui.RunInteractiveConfirm(args, log)
 		if choice == "" || len(confirmedTargets) == 0 {
 			log.Event("结束", "主程序退出（用户取消删除），未删除任何目标")
-			// RunInteractiveConfirm 取消时已打印日志路径并完成一次回车退出等待，这里不再重复输出或 pause
+			// RunInteractiveConfirm 取消时已做过一次回车退出等待，这里不再重复 pause
 			return
 		}
 		useDetach = (choice == "d")
-		// 使用确认界面最终核定的目标列表执行（包含用户改名重试输入的新路径，且已剔除敏感拦截项）
+		// 使用确认界面最终核定的目标列表执行（已剔除敏感拦截项）
 		args = confirmedTargets
 	} else {
-		log.Event("模式", "非交互模式直接执行（未弹确认界面）")
+		log.Event("模式", "非交互直接执行模式（-f/--force 或 --dry-run 跳过交互确认）")
 	}
 
 	startAll := time.Now()
@@ -346,7 +333,6 @@ func main() {
 		}
 	}
 
-	bgLogDisplay := resolvedLogPath
 	if len(bgTrashList) > 0 {
 		if err := spawnBackgroundCleaner(bgTrashList, log.Path()); err != nil {
 			log.Event("错误", "启动后台清理子进程失败 (%v)，改为当前进程直接删除 %d 个已改名临时目录", err, len(bgTrashList))
@@ -359,10 +345,8 @@ func main() {
 				}
 			}
 		} else {
+			// 日志照常记录，但屏幕不再向用户展示“查看日志”类路径提示
 			log.Event("后台清理", "已启动无窗口后台清理子进程删除 %d 个已改名临时目录（写入同一日志文件，标记 [后台清理]）", len(bgTrashList))
-			if !q && !*jsonOut {
-				fmt.Printf("提示：后台清理完成后可查看同一日志确认结果：%s\n", bgLogDisplay)
-			}
 		}
 	}
 
@@ -414,9 +398,6 @@ func main() {
 			fmt.Println("  建议: 关闭正在使用这些文件的程序（如编辑器、终端、运行中的服务）后，")
 			fmt.Println("        重新把文件夹拖到 fdel 图标上再删一次即可清理干净。")
 		}
-		fmt.Printf("  详细操作日志: %s\n", resolvedLogPath)
-	} else if !*jsonOut && !q {
-		fmt.Printf("日志已记录: %s\n", resolvedLogPath)
 	}
 
 	exitCode := 0
